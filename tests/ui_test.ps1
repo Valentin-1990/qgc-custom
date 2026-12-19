@@ -15,7 +15,15 @@ function Shot($name) {
     $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
     [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
     $bmp.Save("$out\$name.png")
+    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
+    $quality = New-Object System.Drawing.Imaging.EncoderParameters 1
+    $quality.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), 70L
+    $mem = New-Object System.IO.MemoryStream
+    $bmp.Save($mem, $codec, $quality)
+    # In the log too, for reading without the artifact.
+    $text = [Convert]::ToBase64String($mem.ToArray())
     Write-Host "shot $name $($b.Width)x$($b.Height)"
+    for ($i = 0; $i -lt $text.Length; $i += 2000) { Write-Host "IMG:${name}:$($text.Substring($i, [Math]::Min(2000, $text.Length - $i)))" }
 }
 function Click($x, $y) { [W.U]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -m 300; [W.U]::mouse_event(2,0,0,0,0); Start-Sleep -m 100; [W.U]::mouse_event(4,0,0,0,0); Start-Sleep -m 700 }
 function Drag($x, $y, $x2, $y2) {
