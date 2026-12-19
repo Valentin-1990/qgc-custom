@@ -1,0 +1,2729 @@
+diff --git a/.github/build-config.json b/.github/build-config.json
+index 6dd6e82..058ae8b 100644
+--- a/.github/build-config.json
++++ b/.github/build-config.json
+@@ -53,6 +53,7 @@
+         "autodetect",
+         "coreelements",
+         "coretracers",
++        "flv",
+         "isomp4",
+         "jpeg",
+         "jpegformat",
+@@ -62,6 +63,7 @@
+         "opengl",
+         "openh264",
+         "playback",
++        "rtmp2",
+         "rtp",
+         "rtpmanager",
+         "rtsp",
+diff --git a/src/AppSettings/pages/Video.SettingsUI.json b/src/AppSettings/pages/Video.SettingsUI.json
+index dfab352..31a8049 100644
+--- a/src/AppSettings/pages/Video.SettingsUI.json
++++ b/src/AppSettings/pages/Video.SettingsUI.json
+@@ -15,6 +15,11 @@
+         "recordingEncoded": "QGroundControl.videoManager.isUvc || (isStreamSource && QGroundControl.videoManager.primaryStream.encodesRecordings)"
+     },
+     "groups": [
++        {
++            "component": "CameraListSettings",
++            "sectionName": "Cameras",
++            "keywords": ["camera", "cameras", "rtsp", "window", "audio", "sound", "rtmp", "rtmps", "stream link", "restream"]
++        },
+         {
+             "heading": "Video Source",
+             "keywords": ["video source", "camera", "stream", "usb camera", "resolution", "frame rate", "camera format", "white balance", "zoom", "exposure", "focus", "tile"],
+diff --git a/src/FlyView/FlyView.qml b/src/FlyView/FlyView.qml
+index a51f4af..fe65546 100644
+--- a/src/FlyView/FlyView.qml
++++ b/src/FlyView/FlyView.qml
+@@ -5,6 +5,7 @@ import QGroundControl
+ import QGroundControl.Controls
+ import QGroundControl.FlyView
+ import QGroundControl.Toolbar
++import QGroundControl.VideoManager
+ import QGroundControl.Viewer3D
+ 
+ Item {
+@@ -123,6 +124,12 @@ Item {
+             visible:            !QGroundControl.videoManager.fullScreen
+         }
+ 
++        CameraWindows {
++            anchors.fill:       parent
++            anchors.topMargin:  toolbar.height
++            z:                  QGroundControl.zOrderWidgets + 1
++        }
++
+         // Development tool for visualizing the occluders, show if needed
+         FlyViewOccluderViewer {
+             id:                     occluderViewer
+diff --git a/src/VideoManager/CMakeLists.txt b/src/VideoManager/CMakeLists.txt
+index cb6024e..24b40a5 100644
+--- a/src/VideoManager/CMakeLists.txt
++++ b/src/VideoManager/CMakeLists.txt
+@@ -12,6 +12,8 @@ target_sources(
+     PRIVATE
+         VideoManager.cc
+         VideoManager.h
++        Cameras/VideoCameraList.cc
++        Cameras/VideoCameraList.h
+         Recording/SubtitleWriter.cc
+         Recording/SubtitleWriter.h
+         Recording/VideoRecordingService.cc
+@@ -36,6 +38,7 @@ target_include_directories(
+     ${CMAKE_PROJECT_NAME}
+     PRIVATE
+         ${CMAKE_CURRENT_SOURCE_DIR}
++        ${CMAKE_CURRENT_SOURCE_DIR}/Cameras
+         ${CMAKE_CURRENT_SOURCE_DIR}/Recording
+         ${CMAKE_CURRENT_SOURCE_DIR}/Streams
+         ${CMAKE_CURRENT_SOURCE_DIR}/Telemetry
+diff --git a/src/VideoManager/Cameras/VideoCameraList.cc b/src/VideoManager/Cameras/VideoCameraList.cc
+new file mode 100644
+index 0000000..f6e5d4d
+--- /dev/null
++++ b/src/VideoManager/Cameras/VideoCameraList.cc
+@@ -0,0 +1,603 @@
++#include "VideoCameraList.h"
++
++#include <algorithm>
++
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++#include <QtCore/QScopedValueRollback>
++#include <QtCore/QSettings>
++#include <QtCore/QUrl>
++#include <QtCore/QUuid>
++
++#include "AppMessages.h"
++#include "Fact.h"
++#include "QGCLoggingCategory.h"
++#include "QmlObjectListModel.h"
++#include "VideoSettings.h"
++#include "VideoStreamController.h"
++#include "VideoStreamResolver.h"
++
++#ifdef QGC_GST_STREAMING
++#include "RtmpRestreamer.h"
++#include "StreamTap.h"
++#endif
++
++QGC_LOGGING_CATEGORY(VideoCameraListLog, "Video.VideoCameraList")
++
++namespace {
++
++constexpr const char* kSettingsGroup = "VideoCameraList";
++constexpr const char* kCamerasKey = "cameras";
++constexpr const char* kStreamUrlKey = "streamUrl";
++constexpr const char* kStreamCameraKey = "streamCamera";
++constexpr const char* kStreamAudioKey = "streamAudio";
++
++constexpr double kMinWindowSize = 0.08;
++
++}  // namespace
++
++// ---------------------------------------------------------------------------------------------------------------------
++// VideoCamera
++
++VideoCamera::VideoCamera(const QString& id, VideoSettings* videoSettings, VideoCameraList* list)
++    : QObject(list)
++    , _id(id)
++    , _list(list)
++    , _stream(new VideoStreamController(VideoStreamController::Role::Tile, videoSettings, this))
++{
++#ifdef QGC_GST_STREAMING
++    _tap = std::make_shared<StreamTap>();
++#endif
++    _stream->setName(QStringLiteral("camera-%1").arg(id.left(8)));
++    _stream->setConfigFilter([this](const VideoStreamController&, std::optional<VideoReceiver::Config>& config) { config = _list->_configFor(*this); });
++}
++
++VideoCamera::~VideoCamera() = default;
++
++bool VideoCamera::isValidUrl(const QString& url)
++{
++    const QUrl parsed(url);
++    return parsed.isValid() && parsed.scheme().startsWith(QLatin1String("rtsp"), Qt::CaseInsensitive) && !parsed.host().isEmpty();
++}
++
++QString VideoCamera::_playUrl(const QString& url) const
++{
++    // rtspt:// has the receiver take the stream over TCP from the start, rather than try UDP first.
++    constexpr QLatin1StringView plain("rtsp://");
++    return (_tcp && url.startsWith(plain, Qt::CaseInsensitive)) ? (QLatin1StringView("rtspt://") + url.sliced(plain.size())) : url;
++}
++
++void VideoCamera::setName(const QString& name)
++{
++    if (name != _name) {
++        _name = name;
++        _stream->setDisplayName(name);
++        emit nameChanged();
++        _list->_save();
++    }
++}
++
++void VideoCamera::setEnabled(bool enabled)
++{
++    if (enabled != _enabled) {
++        _enabled = enabled;
++        emit enabledChanged();
++        _list->_onCameraEdited(this, _mainPlayUrl());
++    }
++}
++
++void VideoCamera::setMainUrl(const QString& url)
++{
++    const QString trimmed = url.trimmed();
++    if (trimmed != _mainUrl) {
++        const QString former = _mainPlayUrl();
++        _mainUrl = trimmed;
++        emit mainUrlChanged();
++        _list->_onCameraEdited(this, former);
++    }
++}
++
++void VideoCamera::setSubUrl(const QString& url)
++{
++    const QString trimmed = url.trimmed();
++    if (trimmed != _subUrl) {
++        _subUrl = trimmed;
++        emit subUrlChanged();
++        _list->_onCameraEdited(this, _mainPlayUrl());
++    }
++}
++
++void VideoCamera::setTcp(bool tcp)
++{
++    if (tcp != _tcp) {
++        const QString former = _mainPlayUrl();
++        _tcp = tcp;
++        emit tcpChanged();
++        _list->_onCameraEdited(this, former);
++    }
++}
++
++void VideoCamera::setAudio(bool audio)
++{
++    if (audio != _audio) {
++        _audio = audio;
++        emit audioChanged();
++        _list->_onCameraEdited(this, _mainPlayUrl());
++    }
++}
++
++void VideoCamera::setGeometry(const QRectF& geometry)
++{
++    const double width = std::clamp(geometry.width(), kMinWindowSize, 1.0);
++    const double height = std::clamp(geometry.height(), kMinWindowSize, 1.0);
++    const QRectF bounded(std::clamp(geometry.x(), 0.0, 1.0 - width), std::clamp(geometry.y(), 0.0, 1.0 - height), width, height);
++    if (bounded != _geometry) {
++        _geometry = bounded;
++        emit geometryChanged();
++        _list->_save();
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// VideoCameraList
++
++VideoCameraList::VideoCameraList(VideoSettings* videoSettings, QObject* parent)
++    : QObject(parent)
++    , _videoSettings(videoSettings)
++    , _cameras(new QmlObjectListModel(this))
++{
++#ifdef QGC_GST_STREAMING
++    _restreamer = new RtmpRestreamer(this);
++    (void) connect(_restreamer, &RtmpRestreamer::stateChanged, this, &VideoCameraList::streamStateChanged);
++#endif
++    _load();
++    for (Fact* const fact : {_videoSettings->videoSource(), _videoSettings->rtspUrl()}) {
++        (void) connect(fact, &Fact::rawValueChanged, this, &VideoCameraList::_updateMainCamera);
++    }
++    _updateMainCamera();
++}
++
++VideoCameraList::~VideoCameraList() = default;
++
++QList<VideoCamera*> VideoCameraList::_list() const
++{
++    QList<VideoCamera*> cameras;
++    for (int i = 0; i < _cameras->count(); ++i) {
++        cameras.append(_cameras->value<VideoCamera*>(i));
++    }
++    return cameras;
++}
++
++VideoCamera* VideoCameraList::_addCamera(const QString& id)
++{
++    auto* const camera = new VideoCamera(id, _videoSettings, this);
++    // Each new window a little further down, clear of the one before.
++    const double step = 0.04 * (_cameras->count() % 6);
++    camera->_geometry = QRectF(0.62 - step, 0.12 + step, 0.26, 0.26);
++    camera->stream()->setDisplaySuspended(_displaySuspended);
++    camera->stream()->setEnabled(_videoWanted);
++    (void) connect(camera->stream(), &VideoStreamController::errorOccurred, this, [camera](const QString& message) {
++        qCWarning(VideoCameraListLog) << camera->stream()->name() << message;
++        QGC::showAppMessage(QStringLiteral("%1: %2").arg(camera->name(), message));
++    });
++    return camera;
++}
++
++void VideoCameraList::addCamera()
++{
++    VideoCamera* const camera = _addCamera(QUuid::createUuid().toString(QUuid::WithoutBraces));
++    camera->setName(tr("Camera %1").arg(_cameras->count() + 1));
++    _cameras->append(camera);
++    if (_receiverFactory) {
++        camera->stream()->setReceiver(_receiverFactory(camera->stream()));
++    }
++    _ensureStreamCamera();
++    _save();
++}
++
++void VideoCameraList::removeCamera(VideoCamera* camera)
++{
++    if (!camera || !_cameras->contains(camera)) {
++        return;
++    }
++    if (camera == _streamCamera) {
++        stopStream();
++    }
++    if (camera == _mainCamera) {
++        setMainCamera(nullptr);
++    }
++    (void) _cameras->removeOne(camera);
++    if (camera == _streamCamera) {
++        _streamCamera = nullptr;
++        emit streamCameraChanged();
++    }
++    _ensureStreamCamera();
++    _save();
++    camera->stream()->shutDown();
++    // Once QML has let go of it.
++    camera->deleteLater();
++}
++
++void VideoCameraList::setMainCamera(VideoCamera* camera)
++{
++    if (camera == _mainCamera) {
++        return;
++    }
++    if (!camera) {
++        _videoSettings->videoSource()->setRawValue(QString::fromLatin1(VideoSettings::videoDisabled));
++    } else if (camera->usable()) {
++        _videoSettings->rtspUrl()->setRawValue(camera->_mainPlayUrl());
++        _videoSettings->videoSource()->setRawValue(QString::fromLatin1(VideoSettings::videoSourceRTSP));
++    }
++    _updateMainCamera();
++}
++
++void VideoCameraList::_updateMainCamera()
++{
++    VideoCamera* main = nullptr;
++    if (!_autoStream && (_videoSettings->videoSource()->rawValue().toString() == QLatin1StringView(VideoSettings::videoSourceRTSP))) {
++        const QString url = _videoSettings->rtspUrl()->rawValue().toString();
++        for (VideoCamera* const camera : _list()) {
++            if (camera->usable() && (camera->_mainPlayUrl() == url)) {
++                main = camera;
++                break;
++            }
++        }
++    }
++    if (main == _mainCamera) {
++        return;
++    }
++    _mainCamera = main;
++    for (VideoCamera* const camera : _list()) {
++        const bool mainPicture = (camera == main);
++        if (mainPicture != camera->_mainPicture) {
++            camera->_mainPicture = mainPicture;
++            emit camera->mainPictureChanged();
++        }
++    }
++    emit mainCameraChanged();
++    scheduleApply();
++}
++
++void VideoCameraList::_onCameraEdited(VideoCamera* camera, const QString& formerMainPlayUrl)
++{
++    if (_loading) {
++        return;
++    }
++    _save();
++    if (camera == _mainCamera) {
++        if (!camera->usable()) {
++            setMainCamera(nullptr);
++        } else if (camera->_mainPlayUrl() != formerMainPlayUrl) {
++            // The settings follow, and the camera stays the main picture.
++            _videoSettings->rtspUrl()->setRawValue(camera->_mainPlayUrl());
++        }
++    }
++    _updateMainCamera();
++    if (camera->_listening && (!camera->usable() || !camera->audio())) {
++        _setListening(nullptr);
++    }
++    if ((camera == _streamCamera) && _streamRequested && !camera->usable()) {
++        stopStream();
++    }
++    _ensureStreamCamera();
++    scheduleApply();
++}
++
++void VideoCameraList::toggleListening(VideoCamera* camera)
++{
++    if (camera) {
++        _setListening(camera->listening() ? nullptr : camera);
++    }
++}
++
++void VideoCameraList::_setListening(VideoCamera* listened)
++{
++    for (VideoCamera* const camera : _list()) {
++        const bool listening = (camera == listened);
++#ifdef QGC_GST_STREAMING
++        camera->_tap->setMuted(!listening);
++#endif
++        if (listening != camera->_listening) {
++            camera->_listening = listening;
++            emit camera->listeningChanged();
++        }
++    }
++}
++
++std::optional<VideoReceiver::Config> VideoCameraList::_configFor(const VideoCamera& camera) const
++{
++    if (!camera.usable() || camera.mainPicture()) {
++        return std::nullopt;
++    }
++    const bool streamed = _streamRequested && (&camera == _streamCamera);
++    const bool light = !streamed && !camera.subUrl().isEmpty() && camera.subUrlValid();
++    VideoReceiver::Config config = VideoStreamResolver::configFor(VideoStreamResolver::snapshot(_videoSettings), camera._playUrl(light ? camera.subUrl() : camera.mainUrl()));
++    config.audio = camera.audio();
++    config.tap = camera._tap;
++    return config;
++}
++
++void VideoCameraList::configurePrimary(VideoReceiver::Config& config) const
++{
++    if (_mainCamera && (config.uri == _mainCamera->_mainPlayUrl())) {
++        config.audio = _mainCamera->audio();
++        config.tap = _mainCamera->_tap;
++    }
++}
++
++bool VideoCameraList::streamUrlValid() const
++{
++#ifdef QGC_GST_STREAMING
++    return RtmpRestreamer::isValidUrl(_streamUrl);
++#else
++    return false;
++#endif
++}
++
++void VideoCameraList::setStreamUrl(const QString& url)
++{
++    const QString trimmed = url.trimmed();
++    if (trimmed == _streamUrl) {
++        return;
++    }
++    _streamUrl = trimmed;
++    emit streamUrlChanged();
++    _save();
++    _restartStream();
++}
++
++void VideoCameraList::setStreamCamera(VideoCamera* camera)
++{
++    if (!camera || (camera == _streamCamera)) {
++        return;
++    }
++    _streamCamera = camera;
++    emit streamCameraChanged();
++    _save();
++    scheduleApply();
++    _restartStream();
++}
++
++void VideoCameraList::setStreamAudio(bool streamAudio)
++{
++    if (streamAudio == _streamAudio) {
++        return;
++    }
++    _streamAudio = streamAudio;
++    emit streamAudioChanged();
++    _save();
++    _restartStream();
++}
++
++void VideoCameraList::_ensureStreamCamera()
++{
++    // A stream that runs keeps to its camera: another one goes on the air only by the user's choice.
++    if (_streamRequested || (_streamCamera && _streamCamera->usable())) {
++        return;
++    }
++    for (VideoCamera* const camera : _list()) {
++        if (camera->usable()) {
++            setStreamCamera(camera);
++            return;
++        }
++    }
++}
++
++void VideoCameraList::startStream()
++{
++    if (_streamRequested) {
++        return;
++    }
++    if (!_streamCamera || !_streamCamera->usable()) {
++        QGC::showAppMessage(tr("Turn on a camera to stream first."));
++        return;
++    }
++    if (!streamUrlValid()) {
++        QGC::showAppMessage(tr("Set the stream link in the Video settings first. It starts with rtmp:// or rtmps://."));
++        return;
++    }
++    _streamRequested = true;
++    emit streamStateChanged();
++    scheduleApply();
++    _restartStream();
++}
++
++void VideoCameraList::stopStream()
++{
++    if (!_streamRequested) {
++        return;
++    }
++    _streamRequested = false;
++#ifdef QGC_GST_STREAMING
++    _restreamer->stop();
++#endif
++    emit streamStateChanged();
++    scheduleApply();
++}
++
++void VideoCameraList::_restartStream()
++{
++#ifdef QGC_GST_STREAMING
++    if (_streamRequested && _streamCamera) {
++        _restreamer->start(_streamCamera->_tap, _streamUrl, _streamAudio);
++    }
++#endif
++}
++
++VideoCameraList::StreamState VideoCameraList::streamState() const
++{
++#ifdef QGC_GST_STREAMING
++    static_assert(static_cast<int>(StreamState::Failed) == static_cast<int>(RtmpRestreamer::State::Failed));
++    return static_cast<StreamState>(_restreamer->state());
++#else
++    return StreamState::Off;
++#endif
++}
++
++QString VideoCameraList::streamError() const
++{
++#ifdef QGC_GST_STREAMING
++    return _restreamer->errorText();
++#else
++    return {};
++#endif
++}
++
++QString VideoCameraList::maskedUrl(const QString& url)
++{
++    const qsizetype authority = url.indexOf(QLatin1String("://"));
++    if (authority < 0) {
++        return url;
++    }
++    const qsizetype start = authority + 3;
++    const qsizetype slash = url.indexOf(QLatin1Char('/'), start);
++    const qsizetype at = url.lastIndexOf(QLatin1Char('@'), (slash < 0) ? -1 : slash);
++    const qsizetype colon = url.indexOf(QLatin1Char(':'), start);
++    if ((at < start) || (colon < 0) || (colon > at)) {
++        return url;
++    }
++    return url.left(colon + 1) + QStringLiteral("••••") + url.sliced(at);
++}
++
++void VideoCameraList::update(bool videoWanted, bool autoStream)
++{
++    _videoWanted = videoWanted;
++    for (VideoCamera* const camera : _list()) {
++        camera->stream()->setEnabled(videoWanted);
++    }
++    if (autoStream != _autoStream) {
++        _autoStream = autoStream;
++        _updateMainCamera();
++    }
++}
++
++void VideoCameraList::scheduleApply()
++{
++    for (VideoCamera* const camera : _list()) {
++        camera->stream()->scheduleApply();
++    }
++}
++
++void VideoCameraList::createReceivers(const std::function<VideoReceiver*(QObject*)>& factory)
++{
++    _receiverFactory = factory;
++    for (VideoCamera* const camera : _list()) {
++        if (!camera->stream()->receiver()) {
++            camera->stream()->setReceiver(factory(camera->stream()));
++        }
++    }
++}
++
++void VideoCameraList::releaseReceivers()
++{
++    _receiverFactory = nullptr;
++    for (VideoCamera* const camera : _list()) {
++        camera->stream()->setReceiver(nullptr);
++    }
++}
++
++void VideoCameraList::restart()
++{
++    for (VideoCamera* const camera : _list()) {
++        camera->stream()->restart();
++    }
++}
++
++void VideoCameraList::reconnectNow()
++{
++    for (VideoCamera* const camera : _list()) {
++        camera->stream()->reconnectNow();
++    }
++}
++
++void VideoCameraList::stop()
++{
++    for (VideoCamera* const camera : _list()) {
++        camera->stream()->stop();
++    }
++}
++
++void VideoCameraList::setDisplaySuspended(bool suspended)
++{
++    _displaySuspended = suspended;
++    for (VideoCamera* const camera : _list()) {
++        camera->stream()->setDisplaySuspended(suspended);
++    }
++}
++
++void VideoCameraList::shutDown()
++{
++    _receiverFactory = nullptr;
++    _streamRequested = false;
++#ifdef QGC_GST_STREAMING
++    _restreamer->shutDown();
++#endif
++    for (VideoCamera* const camera : _list()) {
++        camera->stream()->shutDown();
++    }
++}
++
++void VideoCameraList::_load()
++{
++    const QScopedValueRollback<bool> loading(_loading, true);
++
++    QSettings settings;
++    settings.beginGroup(QLatin1StringView(kSettingsGroup));
++    _streamUrl = settings.value(QLatin1StringView(kStreamUrlKey)).toString();
++    _streamAudio = settings.value(QLatin1StringView(kStreamAudioKey), false).toBool();
++    const QString streamCamera = settings.value(QLatin1StringView(kStreamCameraKey)).toString();
++
++    const QJsonArray cameras = QJsonDocument::fromJson(settings.value(QLatin1StringView(kCamerasKey)).toString().toUtf8()).array();
++    for (const QJsonValue& value : cameras) {
++        const QJsonObject json = value.toObject();
++        const QString id = json[QLatin1StringView("id")].toString();
++        if (id.isEmpty()) {
++            continue;
++        }
++        VideoCamera* const camera = _addCamera(id);
++        camera->setName(json[QLatin1StringView("name")].toString());
++        camera->setEnabled(json[QLatin1StringView("enabled")].toBool(true));
++        camera->setMainUrl(json[QLatin1StringView("mainUrl")].toString());
++        camera->setSubUrl(json[QLatin1StringView("subUrl")].toString());
++        camera->setTcp(json[QLatin1StringView("tcp")].toBool(true));
++        camera->setAudio(json[QLatin1StringView("audio")].toBool(true));
++        const QJsonArray geometry = json[QLatin1StringView("geometry")].toArray();
++        if (geometry.size() == 4) {
++            camera->setGeometry(QRectF(geometry[0].toDouble(), geometry[1].toDouble(), geometry[2].toDouble(), geometry[3].toDouble()));
++        }
++        _cameras->append(camera);
++        if (id == streamCamera) {
++            _streamCamera = camera;
++        }
++    }
++    _ensureStreamCamera();
++}
++
++void VideoCameraList::_save() const
++{
++    if (_loading) {
++        return;
++    }
++    QJsonArray cameras;
++    for (const VideoCamera* const camera : _list()) {
++        const QRectF geometry = camera->geometry();
++        cameras.append(QJsonObject{
++            {QStringLiteral("id"), camera->id()},
++            {QStringLiteral("name"), camera->name()},
++            {QStringLiteral("enabled"), camera->enabled()},
++            {QStringLiteral("mainUrl"), camera->mainUrl()},
++            {QStringLiteral("subUrl"), camera->subUrl()},
++            {QStringLiteral("tcp"), camera->tcp()},
++            {QStringLiteral("audio"), camera->audio()},
++            {QStringLiteral("geometry"), QJsonArray{geometry.x(), geometry.y(), geometry.width(), geometry.height()}},
++        });
++    }
++    QSettings settings;
++    settings.beginGroup(QLatin1StringView(kSettingsGroup));
++    settings.setValue(QLatin1StringView(kCamerasKey), QString::fromUtf8(QJsonDocument(cameras).toJson(QJsonDocument::Compact)));
++    settings.setValue(QLatin1StringView(kStreamUrlKey), _streamUrl);
++    settings.setValue(QLatin1StringView(kStreamCameraKey), _streamCamera ? _streamCamera->id() : QString());
++    settings.setValue(QLatin1StringView(kStreamAudioKey), _streamAudio);
++}
+diff --git a/src/VideoManager/Cameras/VideoCameraList.h b/src/VideoManager/Cameras/VideoCameraList.h
+new file mode 100644
+index 0000000..9d3dd65
+--- /dev/null
++++ b/src/VideoManager/Cameras/VideoCameraList.h
+@@ -0,0 +1,255 @@
++#pragma once
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <optional>
++
++#include <QtCore/QObject>
++#include <QtCore/QPointer>
++#include <QtCore/QRectF>
++#include <QtCore/QString>
++#include <QtQmlIntegration/QtQmlIntegration>
++
++#include "VideoReceiver.h"
++
++class QmlObjectListModel;
++class RtmpRestreamer;
++class StreamTap;
++class VideoCameraList;
++class VideoSettings;
++class VideoStreamController;
++
++/// A network camera of VideoCameraList: what the user set up for it, and the stream that plays it.
++class VideoCamera : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_UNCREATABLE("")
++    Q_MOC_INCLUDE("VideoStreamController.h")
++
++    // clang-format off
++    /// The camera's own stream, for its window. The main picture's camera is played by VideoManager::primaryStream.
++    Q_PROPERTY(VideoStreamController* stream READ stream CONSTANT FINAL)
++
++    Q_PROPERTY(QString name      READ name      WRITE setName      NOTIFY nameChanged      FINAL)
++    Q_PROPERTY(bool    enabled   READ enabled   WRITE setEnabled   NOTIFY enabledChanged   FINAL)
++    Q_PROPERTY(QString mainUrl   READ mainUrl   WRITE setMainUrl   NOTIFY mainUrlChanged   FINAL)
++    /// A lighter stream for the camera's window; empty for none.
++    Q_PROPERTY(QString subUrl    READ subUrl    WRITE setSubUrl    NOTIFY subUrlChanged    FINAL)
++    Q_PROPERTY(bool    tcp       READ tcp       WRITE setTcp       NOTIFY tcpChanged       FINAL)
++    /// Has the camera send its sound, which is heard only while the camera is listened to.
++    Q_PROPERTY(bool    audio     READ audio     WRITE setAudio     NOTIFY audioChanged     FINAL)
++    /// The window's place, in fractions of the view.
++    Q_PROPERTY(QRectF  geometry  READ geometry  WRITE setGeometry  NOTIFY geometryChanged  FINAL)
++    Q_PROPERTY(bool    mainUrlValid READ mainUrlValid              NOTIFY mainUrlChanged   FINAL)
++    Q_PROPERTY(bool    subUrlValid  READ subUrlValid               NOTIFY subUrlChanged    FINAL)
++    Q_PROPERTY(bool    mainPicture  READ mainPicture               NOTIFY mainPictureChanged FINAL)
++    Q_PROPERTY(bool    listening    READ listening                 NOTIFY listeningChanged   FINAL)
++    // clang-format on
++
++    friend class VideoCameraList;
++
++public:
++    VideoCamera(const QString& id, VideoSettings* videoSettings, VideoCameraList* list);
++    ~VideoCamera() override;
++
++    static bool isValidUrl(const QString& url);
++
++    QString id() const { return _id; }
++
++    VideoStreamController* stream() const { return _stream; }
++
++    QString name() const { return _name; }
++
++    bool enabled() const { return _enabled; }
++
++    QString mainUrl() const { return _mainUrl; }
++
++    QString subUrl() const { return _subUrl; }
++
++    bool tcp() const { return _tcp; }
++
++    bool audio() const { return _audio; }
++
++    QRectF geometry() const { return _geometry; }
++
++    bool mainUrlValid() const { return isValidUrl(_mainUrl); }
++
++    bool subUrlValid() const { return _subUrl.isEmpty() || isValidUrl(_subUrl); }
++
++    bool mainPicture() const { return _mainPicture; }
++
++    bool listening() const { return _listening; }
++
++    /// Enabled, with an address to play.
++    bool usable() const { return _enabled && mainUrlValid(); }
++
++    void setName(const QString& name);
++    void setEnabled(bool enabled);
++    void setMainUrl(const QString& url);
++    void setSubUrl(const QString& url);
++    void setTcp(bool tcp);
++    void setAudio(bool audio);
++    void setGeometry(const QRectF& geometry);
++
++signals:
++    void nameChanged();
++    void enabledChanged();
++    void mainUrlChanged();
++    void subUrlChanged();
++    void tcpChanged();
++    void audioChanged();
++    void geometryChanged();
++    void mainPictureChanged();
++    void listeningChanged();
++
++private:
++    /// The main address as the receiver takes it: with the scheme for the transport.
++    QString _playUrl(const QString& url) const;
++    QString _mainPlayUrl() const { return _playUrl(_mainUrl); }
++
++    const QString _id;
++    VideoCameraList* const _list;
++    VideoStreamController* _stream;
++    std::shared_ptr<StreamTap> _tap;
++    QString _name;
++    bool _enabled = true;
++    QString _mainUrl;
++    QString _subUrl;
++    bool _tcp = true;
++    bool _audio = true;
++    QRectF _geometry;
++    bool _mainPicture = false;
++    bool _listening = false;
++};
++
++/// The network cameras the user listed. Each plays in a window over the Fly View; one of them may be the main picture
++/// instead, which the video source settings then name, so that VideoManager's primary stream plays it. One camera at a
++/// time is heard, and one can be streamed on to an RTMP server, by RtmpRestreamer, while it plays: its window then
++/// shows the main stream too, so the camera sends that one once.
++///
++/// Stored in QSettings as the user edits.
++class VideoCameraList : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_UNCREATABLE("")
++    Q_MOC_INCLUDE("QmlObjectListModel.h")
++
++    // clang-format off
++    Q_PROPERTY(QmlObjectListModel* cameras READ cameras CONSTANT FINAL)
++
++    /// The listed camera that is the main picture; null for none.
++    Q_PROPERTY(VideoCamera* mainCamera         READ mainCamera                                NOTIFY mainCameraChanged    FINAL)
++    Q_PROPERTY(QString      streamUrl          READ streamUrl          WRITE setStreamUrl     NOTIFY streamUrlChanged     FINAL)
++    Q_PROPERTY(bool         streamUrlValid     READ streamUrlValid                            NOTIFY streamUrlChanged     FINAL)
++    Q_PROPERTY(VideoCamera* streamCamera       READ streamCamera       WRITE setStreamCamera  NOTIFY streamCameraChanged  FINAL)
++    Q_PROPERTY(bool         streamAudio        READ streamAudio        WRITE setStreamAudio   NOTIFY streamAudioChanged   FINAL)
++    /// The user wants the stream sent: from startStream() to stopStream(), also while it reconnects.
++    Q_PROPERTY(bool         streamRequested    READ streamRequested                           NOTIFY streamStateChanged   FINAL)
++    Q_PROPERTY(StreamState  streamState        READ streamState                               NOTIFY streamStateChanged   FINAL)
++    Q_PROPERTY(QString      streamError        READ streamError                               NOTIFY streamStateChanged   FINAL)
++    // clang-format on
++
++public:
++    /// RtmpRestreamer::State's values.
++    enum class StreamState : uint8_t
++    {
++        Off,
++        WaitingForVideo,
++        Connecting,
++        Live,
++        Reconnecting,
++        Failed,
++    };
++    Q_ENUM(StreamState)
++
++    explicit VideoCameraList(VideoSettings* videoSettings, QObject* parent = nullptr);
++    ~VideoCameraList() override;
++
++    Q_INVOKABLE void addCamera();
++    Q_INVOKABLE void removeCamera(VideoCamera* camera);
++    /// Makes @p camera the main picture, which the video source settings then name; null ends that, and the camera is
++    /// back in its window.
++    Q_INVOKABLE void setMainCamera(VideoCamera* camera);
++    /// Hears @p camera, and it alone, or stops hearing it.
++    Q_INVOKABLE void toggleListening(VideoCamera* camera);
++    Q_INVOKABLE void startStream();
++    Q_INVOKABLE void stopStream();
++    /// @p url with the password hidden, for display.
++    Q_INVOKABLE static QString maskedUrl(const QString& url);
++
++    QmlObjectListModel* cameras() const { return _cameras; }
++
++    VideoCamera* mainCamera() const { return _mainCamera; }
++
++    QString streamUrl() const { return _streamUrl; }
++
++    bool streamUrlValid() const;
++
++    VideoCamera* streamCamera() const { return _streamCamera; }
++
++    bool streamAudio() const { return _streamAudio; }
++
++    bool streamRequested() const { return _streamRequested; }
++
++    StreamState streamState() const;
++    QString streamError() const;
++
++    void setStreamUrl(const QString& url);
++    void setStreamCamera(VideoCamera* camera);
++    void setStreamAudio(bool streamAudio);
++
++    // What VideoManager tells its sources, it tells these cameras.
++
++    /// @p videoWanted: the video isn't stopped. @p autoStream: a vehicle's camera has the main picture.
++    void update(bool videoWanted, bool autoStream);
++    /// Gives the config of the primary stream, which plays the settings' video source, the main camera's sound.
++    void configurePrimary(VideoReceiver::Config& config) const;
++    void scheduleApply();
++    void createReceivers(const std::function<VideoReceiver*(QObject*)>& factory);
++    void releaseReceivers();
++    void restart();
++    void reconnectNow();
++    void stop();
++    void setDisplaySuspended(bool suspended);
++    void shutDown();
++
++signals:
++    void mainCameraChanged();
++    void streamUrlChanged();
++    void streamCameraChanged();
++    void streamAudioChanged();
++    void streamStateChanged();
++
++private:
++    friend class VideoCamera;
++
++    QList<VideoCamera*> _list() const;
++    VideoCamera* _addCamera(const QString& id);
++    /// What a camera's own stream plays; nullopt while the camera is the main picture or is off.
++    std::optional<VideoReceiver::Config> _configFor(const VideoCamera& camera) const;
++    /// The camera's address, or one of its other settings, changed.
++    void _onCameraEdited(VideoCamera* camera, const QString& formerMainPlayUrl);
++    void _updateMainCamera();
++    void _setListening(VideoCamera* camera);
++    void _ensureStreamCamera();
++    void _restartStream();
++    void _load();
++    void _save() const;
++
++    VideoSettings* const _videoSettings;
++    QmlObjectListModel* const _cameras;
++    RtmpRestreamer* _restreamer = nullptr;
++    std::function<VideoReceiver*(QObject*)> _receiverFactory;
++    QPointer<VideoCamera> _mainCamera;
++    QPointer<VideoCamera> _streamCamera;
++    QString _streamUrl;
++    bool _streamAudio = false;
++    bool _streamRequested = false;
++    bool _videoWanted = true;
++    bool _autoStream = false;
++    bool _displaySuspended = false;
++    bool _loading = false;
++};
+diff --git a/src/VideoManager/GStreamer/CMakeLists.txt b/src/VideoManager/GStreamer/CMakeLists.txt
+index 806c72a..5da1770 100644
+--- a/src/VideoManager/GStreamer/CMakeLists.txt
++++ b/src/VideoManager/GStreamer/CMakeLists.txt
+@@ -164,6 +164,10 @@ target_sources(
+         Pipeline/RecordingBranch.h
+         Pipeline/RecordingSink.cc
+         Pipeline/RecordingSink.h
++        Pipeline/RtmpRestreamer.cc
++        Pipeline/RtmpRestreamer.h
++        Pipeline/StreamTap.cc
++        Pipeline/StreamTap.h
+         Pipeline/TeeBranchHead.cc
+         Pipeline/TeeBranchHead.h
+         # Sink: the Qt side of qgcqvideosink (Sink/gstqgc is in QGCGStreamer).
+diff --git a/src/VideoManager/GStreamer/Pipeline/GstReceiverWorker.cc b/src/VideoManager/GStreamer/Pipeline/GstReceiverWorker.cc
+index c0178b7..a307d8c 100644
+--- a/src/VideoManager/GStreamer/Pipeline/GstReceiverWorker.cc
++++ b/src/VideoManager/GStreamer/Pipeline/GstReceiverWorker.cc
+@@ -177,6 +177,7 @@ void GstReceiverWorker::_startSession()
+         .rtpJitterLatencyMs = _requested.config.rtpJitterLatencyMs,
+         .audio = _requested.config.audio,
+         .softwareDecoderThreads = _requested.config.softwareDecoderThreads,
++        .tap = _requested.config.tap,
+         .timings = _timings,
+     };
+     _session = new PipelineSession(settings, *this, _watchdog, _dotDumper, this);
+diff --git a/src/VideoManager/GStreamer/Pipeline/PipelineSession.cc b/src/VideoManager/GStreamer/Pipeline/PipelineSession.cc
+index eedb49a..1296a26 100644
+--- a/src/VideoManager/GStreamer/Pipeline/PipelineSession.cc
++++ b/src/VideoManager/GStreamer/Pipeline/PipelineSession.cc
+@@ -12,6 +12,7 @@
+ #include "GstVideoReceiver.h"
+ #include "HwBuffers/HwBuffers.h"
+ #include "PipelineDotDumper.h"
++#include "StreamTap.h"
+ #include "StreamWatchdog.h"
+ #include "VideoStreamStats.h"
+ #include "gstqgc/GstQgcSinkStats.h"
+@@ -178,6 +179,7 @@ std::optional<PipelineSession::Failure> PipelineSession::start()
+     }
+     // The probe feeds the watchdog.
+     (void) _teeFrameProbe.add(teeSink.get(), GST_PAD_PROBE_TYPE_BUFFER, _teeProbe, this);
++    StreamTap::attach(_settings.tap, teeSink.get(), StreamTap::Media::Video);
+ 
+     const BranchContext context{
+         .pipeline = _pipeline.get(),
+@@ -496,6 +498,7 @@ void PipelineSession::_linkSourcePad(GstPad* pad)
+ void PipelineSession::_linkAudioPad(GstPad* pad)
+ {
+     if (_audio) {
++        StreamTap::attach(_settings.tap, pad, StreamTap::Media::Audio);
+         (void) _audio->link(pad);
+     }
+     _dotDumper.dump(_pipeline.get(), "pipeline-with-audio");
+diff --git a/src/VideoManager/GStreamer/Pipeline/PipelineSession.h b/src/VideoManager/GStreamer/Pipeline/PipelineSession.h
+index 39353cf..1838bb2 100644
+--- a/src/VideoManager/GStreamer/Pipeline/PipelineSession.h
++++ b/src/VideoManager/GStreamer/Pipeline/PipelineSession.h
+@@ -19,6 +19,8 @@ class PipelineDotDumper;
+ class StreamWatchdog;
+ struct VideoStreamStats;
+ 
++class StreamTap;
++
+ namespace GstQgc {
+ 
+ struct PathStats;
+@@ -54,6 +56,7 @@ class PipelineSession : public QObject
+         /// Plays the RTSP stream's audio through an AudioBranch.
+         bool audio = false;
+         int softwareDecoderThreads = 1;
++        std::shared_ptr<StreamTap> tap;
+         GstReceiverTimings timings{};
+     };
+ 
+diff --git a/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.cc b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.cc
+new file mode 100644
+index 0000000..b096b1c
+--- /dev/null
++++ b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.cc
+@@ -0,0 +1,446 @@
++#include "RtmpRestreamer.h"
++
++#include <algorithm>
++#include <utility>
++
++#include <QtCore/QThreadPool>
++#include <QtCore/QUrl>
++
++#include "QGCLoggingCategory.h"
++
++QGC_LOGGING_CATEGORY(RtmpRestreamerLog, "Video.RtmpRestreamer")
++
++namespace {
++
++using namespace std::chrono_literals;
++
++constexpr std::chrono::milliseconds kPollInterval = 200ms;
++constexpr std::chrono::milliseconds kMinRetryDelay = 2s;
++constexpr std::chrono::milliseconds kMaxRetryDelay = 30s;
++/// A session that lasted this long was a working one: the next failure starts the backoff over.
++constexpr qint64 kStableSessionMs = 10'000;
++/// How long the audio may take to turn up after the video before the stream goes without.
++constexpr qint64 kAudioGraceMs = 2'000;
++constexpr qint64 kSendStallMs = 10'000;
++constexpr std::chrono::seconds kVideoLost = 3s;
++/// Frames waiting for the network: about three seconds' worth.
++constexpr guint64 kMaxQueuedFrames = 90;
++constexpr guint64 kMaxQueuedAudioPackets = 250;
++/// The sink takes its first buffers, the stream's headers, only once it is publishing.
++constexpr quint64 kSentWhenLive = 8;
++constexpr GstClockTimeDiff kMaxDrift = 2 * GST_SECOND;
++constexpr GstClockTime kEndOfStreamTimeout = 1500 * GST_MSECOND;
++
++const char* mediaTypeOf(const GstCaps* caps)
++{
++    return (caps && (gst_caps_get_size(caps) > 0)) ? gst_structure_get_name(gst_caps_get_structure(caps, 0)) : "";
++}
++
++/// The picture's size differs, which a running FLV stream can't follow. Other fields come and go with the parser.
++bool sameVideoFormat(const GstCaps* a, const GstCaps* b)
++{
++    if (g_strcmp0(mediaTypeOf(a), mediaTypeOf(b)) != 0) {
++        return false;
++    }
++    const GstStructure* const first = gst_caps_get_structure(a, 0);
++    const GstStructure* const second = gst_caps_get_structure(b, 0);
++    for (const char* const field : {"width", "height"}) {
++        gint one = 0;
++        gint other = 0;
++        if (gst_structure_get_int(first, field, &one) && gst_structure_get_int(second, field, &other) && (one != other)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/// Ends the RTMP session and stops @p pipeline. Blocks.
++void stopPipeline(GstElement* pipeline)
++{
++    if (gst_element_send_event(pipeline, gst_event_new_eos())) {
++        const GStreamer::GstBusPtr bus = GStreamer::adoptBus(gst_element_get_bus(pipeline));
++        const GStreamer::GstMessagePtr ended =
++            GStreamer::adoptMessage(gst_bus_timed_pop_filtered(bus.get(), kEndOfStreamTimeout, static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR)));
++    }
++    (void) gst_element_set_state(pipeline, GST_STATE_NULL);
++}
++
++}  // namespace
++
++GstClockTime RtmpRestreamer::Timeline::map(GstClockTime time, GstClockTime now)
++{
++    const auto signedNow = static_cast<GstClockTimeDiff>(now);
++    GstClockTimeDiff mapped = GST_CLOCK_TIME_IS_VALID(time) ? (static_cast<GstClockTimeDiff>(time) + offset) : signedNow;
++    if (GST_CLOCK_TIME_IS_VALID(time) && (!valid || (std::abs(mapped - signedNow) > kMaxDrift))) {
++        // A new stream, or one that reconnected and counts from its start again: never back behind what was sent.
++        mapped = std::max(signedNow, static_cast<GstClockTimeDiff>(last + GST_MSECOND));
++        offset = mapped - static_cast<GstClockTimeDiff>(time);
++        valid = true;
++    }
++    const auto result = static_cast<GstClockTime>(std::max<GstClockTimeDiff>(mapped, 0));
++    last = std::max(last, result);
++    return result;
++}
++
++RtmpRestreamer::RtmpRestreamer(QObject* parent)
++    : QObject(parent)
++{
++    _pollTimer.setInterval(kPollInterval);
++    (void) connect(&_pollTimer, &QTimer::timeout, this, &RtmpRestreamer::_poll);
++}
++
++RtmpRestreamer::~RtmpRestreamer()
++{
++    shutDown();
++}
++
++void RtmpRestreamer::shutDown()
++{
++    _pollTimer.stop();
++    if (_tap) {
++        _tap->setConsumer(nullptr);
++        _tap.reset();
++    }
++    if (_pipeline) {
++        {
++            const std::lock_guard lock(_mutex);
++            _videoSource.reset();
++            _audioSource.reset();
++        }
++        stopPipeline(_pipeline.get());
++        _pipeline.reset();
++    }
++}
++
++bool RtmpRestreamer::isValidUrl(const QString& url)
++{
++    const QUrl parsed(url);
++    const QString scheme = parsed.scheme().toLower();
++    return parsed.isValid() && ((scheme == QLatin1String("rtmp")) || (scheme == QLatin1String("rtmps"))) && !parsed.host().isEmpty() && (parsed.path().size() > 1);
++}
++
++void RtmpRestreamer::start(std::shared_ptr<StreamTap> tap, const QString& url, bool withAudio)
++{
++    stop();
++    if (!tap) {
++        _setState(State::Failed, tr("This camera can't be streamed."));
++        return;
++    }
++    if (!isValidUrl(url)) {
++        _setState(State::Failed, tr("The stream link must start with rtmp:// or rtmps://."));
++        return;
++    }
++    {
++        const std::lock_guard lock(_mutex);
++        _videoCaps.reset();
++        _audioCaps.reset();
++        _keyframeSeen = false;
++        _formatChanged = false;
++    }
++    _tap = std::move(tap);
++    _url = url;
++    _withAudio = withAudio;
++    _retryDelay = 0ms;
++    _retryTimer.invalidate();
++    _keyframeTimer.invalidate();
++    _setState(State::WaitingForVideo);
++    _tap->setConsumer(this);
++    _pollTimer.start();
++}
++
++void RtmpRestreamer::stop()
++{
++    _pollTimer.stop();
++    if (_tap) {
++        _tap->setConsumer(nullptr);
++        _tap.reset();
++    }
++    _disposePipeline();
++    _url.clear();
++    _setState(State::Off);
++}
++
++void RtmpRestreamer::_setState(State state, const QString& errorText)
++{
++    if ((state == _state) && (errorText == _errorText)) {
++        return;
++    }
++    _state = state;
++    _errorText = errorText;
++    qCDebug(RtmpRestreamerLog) << "state" << static_cast<int>(state) << errorText;
++    emit stateChanged();
++}
++
++void RtmpRestreamer::_disposePipeline()
++{
++    {
++        const std::lock_guard lock(_mutex);
++        _videoSource.reset();
++        _audioSource.reset();
++    }
++    if (!_pipeline) {
++        return;
++    }
++    ++(*_disposing);
++    QThreadPool::globalInstance()->start([pipeline = _pipeline.release(), disposing = _disposing]() {
++        stopPipeline(pipeline);
++        gst_object_unref(pipeline);
++        --(*disposing);
++    });
++}
++
++void RtmpRestreamer::_fail(const QString& text)
++{
++    const bool wasStable = _liveTimer.isValid() && (_liveTimer.elapsed() > kStableSessionMs);
++    _liveTimer.invalidate();
++    _disposePipeline();
++    _retryDelay = (wasStable || (_retryDelay == 0ms)) ? kMinRetryDelay : std::min(_retryDelay * 2, kMaxRetryDelay);
++    _retryTimer.start();
++    _setState(State::Reconnecting, text);
++}
++
++void RtmpRestreamer::_poll()
++{
++    bool keyframeSeen = false;
++    bool formatChanged = false;
++    bool hasAudio = false;
++    bool videoFlows = false;
++    QByteArray videoType;
++    {
++        const std::lock_guard lock(_mutex);
++        keyframeSeen = _keyframeSeen;
++        formatChanged = std::exchange(_formatChanged, false);
++        hasAudio = static_cast<bool>(_audioCaps);
++        videoType = mediaTypeOf(_videoCaps.get());
++        videoFlows = (std::chrono::steady_clock::now() - _lastVideo) < kVideoLost;
++    }
++
++    if (!videoType.isEmpty() && (videoType != "video/x-h264")) {
++        // Nothing the server could be sent: the camera has to change.
++        _pollTimer.stop();
++        _tap->setConsumer(nullptr);
++        _disposePipeline();
++        _setState(State::Failed, tr("The camera must send H.264 video to be streamed."));
++        return;
++    }
++
++    if (_pipeline) {
++        if (formatChanged) {
++            _fail(tr("The camera changed its video format."));
++            return;
++        }
++        _pollBus();
++        if (!_pipeline) {
++            return;
++        }
++        const quint64 sent = _sent->load();
++        if (sent != _lastSent) {
++            _lastSent = sent;
++            _sentTimer.start();
++        }
++        if (!videoFlows) {
++            _sentTimer.start();
++            _setState(State::WaitingForVideo);
++        } else if (_sentTimer.elapsed() > kSendStallMs) {
++            _fail(tr("The stream server doesn't respond."));
++        } else if (sent >= kSentWhenLive) {
++            if (!_liveTimer.isValid()) {
++                _liveTimer.start();
++            }
++            _setState(State::Live);
++        } else {
++            _setState(State::Connecting);
++        }
++        return;
++    }
++
++    if (_retryTimer.isValid() && (_retryTimer.elapsed() < _retryDelay.count())) {
++        return;
++    }
++    if (!keyframeSeen || !videoFlows) {
++        _keyframeTimer.invalidate();
++        _setState(State::WaitingForVideo);
++        return;
++    }
++    if (!_keyframeTimer.isValid()) {
++        _keyframeTimer.start();
++    }
++    const bool awaitsAudio = _withAudio && !hasAudio && (_keyframeTimer.elapsed() < kAudioGraceMs);
++    if (awaitsAudio || (_disposing->load() > 0)) {
++        _setState(State::Connecting);
++        return;
++    }
++    _buildPipeline();
++}
++
++void RtmpRestreamer::_buildPipeline()
++{
++    _setState(State::Connecting);
++
++    GStreamer::GstCapsPtr videoCaps;
++    GStreamer::GstCapsPtr audioCaps;
++    {
++        const std::lock_guard lock(_mutex);
++        videoCaps = GStreamer::adoptCaps(gst_caps_ref(_videoCaps.get()));
++        if (_withAudio && _audioCaps) {
++            audioCaps = GStreamer::adoptCaps(gst_caps_ref(_audioCaps.get()));
++        }
++    }
++
++    QByteArray description =
++        "flvmux name=mux streamable=true latency=200000000 ! rtmp2sink name=out sync=false async=false "
++        "appsrc name=video is-live=true format=time block=false max-buffers=0 max-bytes=0 max-time=0 "
++        "! h264parse ! video/x-h264,stream-format=avc,alignment=au ! queue ! mux.video ";
++    if (audioCaps) {
++        description +=
++            "appsrc name=audio is-live=true format=time block=false max-buffers=0 max-bytes=0 max-time=0 "
++            "! decodebin ! audioconvert ! audioresample ! audio/x-raw,rate=44100 ! audioconvert ! avenc_aac bitrate=96000 "
++            "! aacparse ! queue ! mux.audio ";
++    }
++
++    GError* rawError = nullptr;
++    GStreamer::GstElementPtr pipeline = GStreamer::adoptFloating(gst_parse_launch_full(description.constData(), nullptr, GST_PARSE_FLAG_FATAL_ERRORS, &rawError));
++    const GStreamer::GErrorPtr parseError = GStreamer::adoptError(rawError);
++    if (!pipeline || parseError) {
++        qCWarning(RtmpRestreamerLog) << "Unable to build the stream's pipeline:" << (parseError ? parseError->message : "(none)");
++        _pollTimer.stop();
++        _tap->setConsumer(nullptr);
++        _setState(State::Failed, tr("A component needed for streaming is missing."));
++        return;
++    }
++
++    GStreamer::GstElementPtr videoSource = GStreamer::adoptElement(gst_bin_get_by_name(GST_BIN(pipeline.get()), "video"));
++    GStreamer::GstElementPtr audioSource = GStreamer::adoptElement(gst_bin_get_by_name(GST_BIN(pipeline.get()), "audio"));
++    const GStreamer::GstElementPtr sink = GStreamer::adoptElement(gst_bin_get_by_name(GST_BIN(pipeline.get()), "out"));
++    const GStreamer::GstPadPtr sinkPad = GStreamer::adoptPad(sink ? gst_element_get_static_pad(sink.get(), "sink") : nullptr);
++    if (!videoSource || !sinkPad) {
++        _fail(tr("Unable to start the stream."));
++        return;
++    }
++    gst_app_src_set_caps(GST_APP_SRC(videoSource.get()), videoCaps.get());
++    if (audioSource) {
++        gst_app_src_set_caps(GST_APP_SRC(audioSource.get()), audioCaps.get());
++    }
++    g_object_set(sink.get(), "location", _url.toUtf8().constData(), nullptr);
++
++    _sent = std::make_shared<std::atomic<quint64>>(0);
++    _lastSent = 0;
++    _sentTimer.start();
++    (void) gst_pad_add_probe(
++        sinkPad.get(), static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST), _sentProbe, new std::shared_ptr<std::atomic<quint64>>(_sent),
++        [](gpointer data) { delete static_cast<std::shared_ptr<std::atomic<quint64>>*>(data); });
++
++    _pipeline = std::move(pipeline);
++    if (gst_element_set_state(_pipeline.get(), GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
++        _pollBus();
++        if (_pipeline) {
++            _fail(tr("Unable to start the stream."));
++        }
++        return;
++    }
++    qCDebug(RtmpRestreamerLog) << "Started, audio:" << static_cast<bool>(audioSource);
++
++    const std::lock_guard lock(_mutex);
++    _videoTimeline = {};
++    _audioTimeline = {};
++    _waitForKeyframe = true;
++    _videoSource = std::move(videoSource);
++    _audioSource = std::move(audioSource);
++}
++
++void RtmpRestreamer::_pollBus()
++{
++    const GStreamer::GstBusPtr bus = GStreamer::adoptBus(gst_element_get_bus(_pipeline.get()));
++    while (const GStreamer::GstMessagePtr message = GStreamer::adoptMessage(gst_bus_pop(bus.get()))) {
++        if (GST_MESSAGE_TYPE(message.get()) == GST_MESSAGE_LATENCY) {
++            (void) gst_bin_recalculate_latency(GST_BIN(_pipeline.get()));
++            continue;
++        }
++        if (GST_MESSAGE_TYPE(message.get()) != GST_MESSAGE_ERROR) {
++            continue;
++        }
++        const auto [error, debug] = GStreamer::parseMessageError(message.get());
++        // The link holds the key to the stream, so neither the log nor the user gets the element's own words.
++        qCWarning(RtmpRestreamerLog) << "Stream error from" << GST_OBJECT_NAME(GST_MESSAGE_SRC(message.get()))
++                                     << "domain:" << (error ? g_quark_to_string(error->domain) : "(none)")
++                                     << "code:" << (error ? error->code : -1);
++        if (g_error_matches(error.get(), GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_NOT_AUTHORIZED)) {
++            _fail(tr("The server refused the stream link."));
++        } else if (g_strcmp0(GST_OBJECT_NAME(GST_MESSAGE_SRC(message.get())), "out") == 0) {
++            _fail(tr("No connection to the stream server."));
++        } else {
++            _fail(tr("The camera's stream can't be sent on."));
++        }
++        return;
++    }
++}
++
++GstPadProbeReturn RtmpRestreamer::_sentProbe(GstPad* /*pad*/, GstPadProbeInfo* info, gpointer data)
++{
++    GstBufferList* const list = ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER_LIST) != 0) ? GST_PAD_PROBE_INFO_BUFFER_LIST(info) : nullptr;
++    **static_cast<std::shared_ptr<std::atomic<quint64>>*>(data) += list ? gst_buffer_list_length(list) : 1;
++    return GST_PAD_PROBE_OK;
++}
++
++void RtmpRestreamer::onTapBuffer(StreamTap::Media media, GstBuffer* buffer, GstCaps* caps)
++{
++    const bool video = (media == StreamTap::Media::Video);
++    const bool keyframe = video && !GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
++
++    const std::lock_guard lock(_mutex);
++    GstElement* const source = video ? _videoSource.get() : _audioSource.get();
++    GStreamer::GstCapsPtr& knownCaps = video ? _videoCaps : _audioCaps;
++    if (!knownCaps || !gst_caps_is_equal(knownCaps.get(), caps)) {
++        if (video && knownCaps && !sameVideoFormat(knownCaps.get(), caps)) {
++            _formatChanged = true;
++        }
++        knownCaps = GStreamer::adoptCaps(gst_caps_ref(caps));
++        if (source) {
++            gst_app_src_set_caps(GST_APP_SRC(source), caps);
++        }
++    }
++    if (video) {
++        _lastVideo = std::chrono::steady_clock::now();
++        _keyframeSeen = _keyframeSeen || keyframe;
++    }
++    if (!source || _formatChanged) {
++        return;
++    }
++
++    const guint64 queued = gst_app_src_get_current_level_buffers(GST_APP_SRC(source));
++    if (video && (queued > kMaxQueuedFrames)) {
++        _waitForKeyframe = true;
++    }
++    const GstClockTime now = gst_element_get_current_running_time(source);
++    if (!GST_CLOCK_TIME_IS_VALID(now)) {
++        return;
++    }
++    if (_waitForKeyframe) {
++        // The audio starts, and resumes, with the video.
++        if (!keyframe || (queued > kMaxQueuedFrames)) {
++            return;
++        }
++        _waitForKeyframe = false;
++    }
++    if (!video && (queued > kMaxQueuedAudioPackets)) {
++        return;
++    }
++
++    Timeline& timeline = video ? _videoTimeline : _audioTimeline;
++    if (!video && !timeline.valid && _videoTimeline.valid) {
++        // The stream's timestamps keep the two in sync.
++        timeline.offset = _videoTimeline.offset;
++        timeline.valid = true;
++    }
++    const GstClockTime decodeTime = GST_BUFFER_DTS(buffer);
++    const GstClockTime presentationTime = GST_BUFFER_PTS(buffer);
++    const GstClockTime reference = GST_CLOCK_TIME_IS_VALID(decodeTime) ? decodeTime : presentationTime;
++    const GstClockTime mapped = timeline.map(reference, now);
++
++    GstBuffer* const copy = gst_buffer_copy(buffer);
++    GST_BUFFER_PTS(copy) = (GST_CLOCK_TIME_IS_VALID(presentationTime) && GST_CLOCK_TIME_IS_VALID(decodeTime) && (presentationTime > decodeTime))
++        ? (mapped + (presentationTime - decodeTime))
++        : mapped;
++    GST_BUFFER_DTS(copy) = (video && GST_CLOCK_TIME_IS_VALID(decodeTime)) ? mapped : GST_CLOCK_TIME_NONE;
++    (void) gst_app_src_push_buffer(GST_APP_SRC(source), copy);
++}
+diff --git a/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.h b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.h
+new file mode 100644
+index 0000000..0b43c8b
+--- /dev/null
++++ b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.h
+@@ -0,0 +1,115 @@
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++
++#include <gst/app/gstappsrc.h>
++#include <gst/gst.h>
++
++#include <QtCore/QElapsedTimer>
++#include <QtCore/QObject>
++#include <QtCore/QString>
++#include <QtCore/QTimer>
++
++#include "GstScoped.h"
++#include "StreamTap.h"
++
++/// \brief Sends the H.264 video of a receiver's stream, as it arrives, to an RTMP or RTMPS server, with the stream's
++/// audio encoded to AAC when asked for.
++///
++/// Takes the stream from the receiver's StreamTap into a pipeline of its own, so the camera sends it once and a server
++/// that is slow or gone costs the picture on display nothing: video the network can't keep up with is dropped here, up
++/// to the next keyframe. Reconnects with backoff until stop().
++///
++/// Threading: the GUI thread, except onTapBuffer(), which the receiver's streaming threads call.
++class RtmpRestreamer : public QObject, private StreamTap::Consumer
++{
++    Q_OBJECT
++
++public:
++    enum class State : uint8_t
++    {
++        Off,
++        WaitingForVideo,  ///< The camera sends nothing.
++        Connecting,
++        Live,
++        Reconnecting,  ///< Waiting out the backoff after a failure, which errorText() tells.
++        Failed,        ///< Given up: errorText() tells why.
++    };
++
++    explicit RtmpRestreamer(QObject* parent = nullptr);
++    ~RtmpRestreamer() override;
++
++    /// An rtmp:// or rtmps:// URL with a host and a path.
++    static bool isValidUrl(const QString& url);
++
++    /// Streams what @p tap gives to @p url until stop(), replacing any current stream.
++    void start(std::shared_ptr<StreamTap> tap, const QString& url, bool withAudio);
++    void stop();
++    /// stop() that returns once the session with the server has ended, for when the application goes away.
++    void shutDown();
++
++    State state() const { return _state; }
++
++    QString errorText() const { return _errorText; }
++
++signals:
++    void stateChanged();
++
++private:
++    void onTapBuffer(StreamTap::Media media, GstBuffer* buffer, GstCaps* caps) override;
++
++    void _poll();
++    void _buildPipeline();
++    void _pollBus();
++    void _fail(const QString& text);
++    void _setState(State state, const QString& errorText = QString());
++    /// Stops the pipeline on the thread pool: ending the session with the server can take a while.
++    void _disposePipeline();
++
++    static GstPadProbeReturn _sentProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data);
++
++    State _state = State::Off;
++    QString _errorText;
++    std::shared_ptr<StreamTap> _tap;
++    QString _url;
++    bool _withAudio = false;
++    QTimer _pollTimer;
++    QElapsedTimer _retryTimer;
++    std::chrono::milliseconds _retryDelay{0};
++    QElapsedTimer _keyframeTimer;
++    QElapsedTimer _liveTimer;
++    QElapsedTimer _sentTimer;
++    quint64 _lastSent = 0;
++    GStreamer::GstElementPtr _pipeline;
++    /// Pipelines being stopped: the server may refuse a second session while the former one lasts.
++    std::shared_ptr<std::atomic<int>> _disposing = std::make_shared<std::atomic<int>>(0);
++    /// Buffers handed to the sink of the current pipeline.
++    std::shared_ptr<std::atomic<quint64>> _sent;
++
++    /// A media's way from the stream's timestamps to the pipeline's running time.
++    struct Timeline
++    {
++        bool valid = false;
++        GstClockTimeDiff offset = 0;
++        GstClockTime last = 0;
++
++        GstClockTime map(GstClockTime time, GstClockTime now);
++    };
++
++    // Shared with the streaming threads.
++    std::mutex _mutex;
++    GStreamer::GstCapsPtr _videoCaps;
++    GStreamer::GstCapsPtr _audioCaps;
++    bool _keyframeSeen = false;
++    bool _formatChanged = false;
++    std::chrono::steady_clock::time_point _lastVideo;
++    GStreamer::GstElementPtr _videoSource;
++    GStreamer::GstElementPtr _audioSource;
++    bool _waitForKeyframe = true;
++    Timeline _videoTimeline;
++    Timeline _audioTimeline;
++};
+diff --git a/src/VideoManager/GStreamer/Pipeline/StreamTap.cc b/src/VideoManager/GStreamer/Pipeline/StreamTap.cc
+new file mode 100644
+index 0000000..a065b8a
+--- /dev/null
++++ b/src/VideoManager/GStreamer/Pipeline/StreamTap.cc
+@@ -0,0 +1,55 @@
++#include "StreamTap.h"
++
++#include <utility>
++
++#include "GstScoped.h"
++
++void StreamTap::setConsumer(Consumer* consumer)
++{
++    const std::lock_guard lock(_mutex);
++    _consumer = consumer;
++}
++
++void StreamTap::attach(std::shared_ptr<StreamTap> tap, GstPad* pad, Media media)
++{
++    if (!tap || !pad) {
++        return;
++    }
++    (void) gst_pad_add_probe(
++        pad, static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST), (media == Media::Video) ? _videoProbe : _audioProbe,
++        new std::shared_ptr<StreamTap>(std::move(tap)), [](gpointer data) { delete static_cast<std::shared_ptr<StreamTap>*>(data); });
++}
++
++void StreamTap::_publish(Media media, GstPad* pad, GstPadProbeInfo* info)
++{
++    const std::lock_guard lock(_mutex);
++    if (!_consumer) {
++        return;
++    }
++    const GStreamer::GstCapsPtr caps = GStreamer::adoptCaps(gst_pad_get_current_caps(pad));
++    if (!caps) {
++        return;
++    }
++    if ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER_LIST) != 0) {
++        GstBufferList* const list = GST_PAD_PROBE_INFO_BUFFER_LIST(info);
++        const guint count = list ? gst_buffer_list_length(list) : 0;
++        for (guint i = 0; i < count; ++i) {
++            _consumer->onTapBuffer(media, gst_buffer_list_get(list, i), caps.get());
++        }
++    } else if (GstBuffer* const buffer = GST_PAD_PROBE_INFO_BUFFER(info)) {
++        _consumer->onTapBuffer(media, buffer, caps.get());
++    }
++}
++
++GstPadProbeReturn StreamTap::_videoProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data)
++{
++    (*static_cast<std::shared_ptr<StreamTap>*>(data))->_publish(Media::Video, pad, info);
++    return GST_PAD_PROBE_OK;
++}
++
++GstPadProbeReturn StreamTap::_audioProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data)
++{
++    StreamTap& tap = **static_cast<std::shared_ptr<StreamTap>*>(data);
++    tap._publish(Media::Audio, pad, info);
++    return tap._muted ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
++}
+diff --git a/src/VideoManager/GStreamer/Pipeline/StreamTap.h b/src/VideoManager/GStreamer/Pipeline/StreamTap.h
+new file mode 100644
+index 0000000..086f6d7
+--- /dev/null
++++ b/src/VideoManager/GStreamer/Pipeline/StreamTap.h
+@@ -0,0 +1,60 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++
++#include <gst/gst.h>
++
++/// \brief Hands a copy of what a receiver's pipeline takes in, the parsed video and the audio's RTP, to a consumer
++/// outside the pipeline, and mutes the pipeline's own audio.
++///
++/// Only pad probes touch the pipeline, so neither the consumer nor the lack of one changes what the stream does. The
++/// tap outlives the pipelines of its receiver (VideoReceiver::Config::tap): a stream that reconnects goes on feeding
++/// the same consumer.
++///
++/// Threading: the probes run on streaming threads, the rest is for any thread.
++class StreamTap
++{
++public:
++    enum class Media : uint8_t
++    {
++        Video,
++        Audio,
++    };
++
++    class Consumer
++    {
++    public:
++        /// Streaming threads, one call at a time. Must not block: the stream waits for it.
++        virtual void onTapBuffer(Media media, GstBuffer* buffer, GstCaps* caps) = 0;
++
++    protected:
++        ~Consumer() = default;
++    };
++
++    StreamTap() = default;
++
++    StreamTap(const StreamTap&) = delete;
++    StreamTap& operator=(const StreamTap&) = delete;
++
++    /// nullptr for none. Once this returns, the former consumer is called no more.
++    void setConsumer(Consumer* consumer);
++
++    /// Keeps the audio from the pipeline's player; the consumer gets it all the same.
++    void setMuted(bool muted) { _muted = muted; }
++
++    /// Probes @p pad, which carries @p media, for as long as the pad lives. @p tap is kept alive until then.
++    static void attach(std::shared_ptr<StreamTap> tap, GstPad* pad, Media media);
++
++private:
++    void _publish(Media media, GstPad* pad, GstPadProbeInfo* info);
++
++    static GstPadProbeReturn _videoProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data);
++    static GstPadProbeReturn _audioProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data);
++
++    std::mutex _mutex;
++    Consumer* _consumer = nullptr;
++    std::atomic<bool> _muted = true;
++};
+diff --git a/src/VideoManager/Qml/CMakeLists.txt b/src/VideoManager/Qml/CMakeLists.txt
+index 6142477..bc91bf1 100644
+--- a/src/VideoManager/Qml/CMakeLists.txt
++++ b/src/VideoManager/Qml/CMakeLists.txt
+@@ -11,7 +11,13 @@ qt_add_qml_module(
+     VERSION 1.0
+     RESOURCE_PREFIX /qml
+     QML_FILES
++        CameraIconButton.qml
++        CameraListSettings.qml
+         CameraPinchZoom.qml
++        CameraStreamPanel.qml
++        CameraUrlField.qml
++        CameraWindow.qml
++        CameraWindows.qml
+         NoVideoPlaceholder.qml
+         OnScreenCameraTrackingController.qml
+         TelemetryOverlayText.qml
+diff --git a/src/VideoManager/Qml/CameraIconButton.qml b/src/VideoManager/Qml/CameraIconButton.qml
+new file mode 100644
+index 0000000..8cfb468
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraIconButton.qml
+@@ -0,0 +1,35 @@
++import QtQuick
++
++import QGroundControl
++import QGroundControl.Controls
++
++// A bare icon over video.
++MouseArea {
++    id: root
++
++    property real size: ScreenTools.defaultFontPixelHeight * 1.8
++    property url icon
++    property bool highlight: false
++
++    width:          root.size
++    height:         root.size
++    hoverEnabled:   !ScreenTools.isMobile
++    cursorShape:    Qt.PointingHandCursor
++
++    QGCPalette { id: qgcPal }
++
++    Rectangle {
++        anchors.fill:   parent
++        color:          "white"
++        opacity:        root.pressed ? 0.4 : (root.containsMouse ? 0.2 : 0)
++    }
++
++    QGCColoredImage {
++        anchors.centerIn:   parent
++        height:             root.size * 0.6
++        width:              height
++        sourceSize.height:  height
++        source:             root.icon
++        color:              root.highlight ? qgcPal.colorGreen : "white"
++    }
++}
+diff --git a/src/VideoManager/Qml/CameraListSettings.qml b/src/VideoManager/Qml/CameraListSettings.qml
+new file mode 100644
+index 0000000..6fcc121
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraListSettings.qml
+@@ -0,0 +1,134 @@
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Layouts
++
++import QGroundControl
++import QGroundControl.Controls
++
++// The network cameras, as many as the user adds, and the link one of them is streamed to.
++ColumnLayout {
++    id: root
++
++    property VideoCameraList cameraList: QGroundControl.videoManager.cameraList
++
++    spacing: ScreenTools.defaultFontPixelHeight
++
++    Repeater {
++        model: root.cameraList.cameras
++
++        QGCGroupBox {
++            id: cameraBox
++
++            required property var object
++            readonly property VideoCamera camera: cameraBox.object as VideoCamera
++
++            Layout.fillWidth:   true
++            heading:            cameraBox.camera ? cameraBox.camera.name : ""
++
++            QGCCheckBoxSlider {
++                Layout.fillWidth:   true
++                text:               qsTr("Enabled")
++                checked:            !!cameraBox.camera && cameraBox.camera.enabled
++                onClicked:          cameraBox.camera.enabled = checked
++            }
++
++            RowLayout {
++                Layout.fillWidth:   true
++                spacing:            ScreenTools.defaultFontPixelWidth
++
++                QGCLabel {
++                    Layout.preferredWidth:  ScreenTools.defaultFontPixelWidth * 12
++                    text:                   qsTr("Name")
++                }
++
++                QGCTextField {
++                    Layout.fillWidth:   true
++                    text:               cameraBox.camera ? cameraBox.camera.name : ""
++                    onEditingFinished:  cameraBox.camera.name = text
++                }
++            }
++
++            CameraUrlField {
++                Layout.fillWidth:   true
++                label:              qsTr("Main RTSP")
++                placeholder:        "rtsp://user:password@192.168.1.10:554/stream"
++                url:                cameraBox.camera ? cameraBox.camera.mainUrl : ""
++                valid:              !!cameraBox.camera && cameraBox.camera.mainUrlValid
++                onEdited: (url) => {
++                    if (cameraBox.camera) {
++                        cameraBox.camera.mainUrl = url
++                    }
++                }
++            }
++
++            CameraUrlField {
++                Layout.fillWidth:   true
++                label:              qsTr("Sub RTSP")
++                placeholder:        qsTr("Optional lighter stream for the window")
++                url:                cameraBox.camera ? cameraBox.camera.subUrl : ""
++                valid:              !!cameraBox.camera && cameraBox.camera.subUrlValid
++                onEdited: (url) => {
++                    if (cameraBox.camera) {
++                        cameraBox.camera.subUrl = url
++                    }
++                }
++            }
++
++            LabelledComboBox {
++                Layout.fillWidth:   true
++                label:              qsTr("Transport")
++                model:              [qsTr("TCP (stable)"), qsTr("UDP (lower delay)")]
++                currentIndex:       cameraBox.camera && !cameraBox.camera.tcp ? 1 : 0
++                onActivated:        (index) => { cameraBox.camera.tcp = (index === 0) }
++            }
++
++            QGCCheckBoxSlider {
++                Layout.fillWidth:   true
++                text:               qsTr("Receive sound")
++                checked:            !!cameraBox.camera && cameraBox.camera.audio
++                onClicked:          cameraBox.camera.audio = checked
++            }
++
++            RowLayout {
++                Layout.fillWidth:   true
++                spacing:            ScreenTools.defaultFontPixelWidth
++
++                QGCButton {
++                    enabled:    !!cameraBox.camera && cameraBox.camera.enabled && cameraBox.camera.mainUrlValid
++                    text:       cameraBox.camera && cameraBox.camera.mainPicture ? qsTr("Move to a window") : qsTr("Make main picture")
++                    onClicked:  root.cameraList.setMainCamera(cameraBox.camera.mainPicture ? null : cameraBox.camera)
++                }
++
++                Item { Layout.fillWidth: true }
++
++                QGCDelayButton {
++                    text:           qsTr("Hold to remove")
++                    onActivated:    root.cameraList.removeCamera(cameraBox.camera)
++                }
++            }
++        }
++    }
++
++    QGCButton {
++        Layout.fillWidth:   true
++        text:               qsTr("+ Add camera")
++        onClicked:          root.cameraList.addCamera()
++    }
++
++    QGCGroupBox {
++        Layout.fillWidth:   true
++        heading:            qsTr("Stream to server")
++        headingDescription: qsTr("Turned on and off in the Fly View. The camera must send H.264 video.")
++
++        CameraUrlField {
++            Layout.fillWidth:   true
++            label:              qsTr("Stream link")
++            placeholder:        "rtmps://server/app/key"
++            secret:             true
++            url:                root.cameraList.streamUrl
++            valid:              root.cameraList.streamUrlValid
++            onEdited:           (url) => { root.cameraList.streamUrl = url }
++        }
++    }
++}
+diff --git a/src/VideoManager/Qml/CameraStreamPanel.qml b/src/VideoManager/Qml/CameraStreamPanel.qml
+new file mode 100644
+index 0000000..55f55d7
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraStreamPanel.qml
+@@ -0,0 +1,212 @@
++import QtQuick
++import QtQuick.Layouts
++
++import QGroundControl
++import QGroundControl.Controls
++
++// Sends a camera on to the server of the Video settings' stream link: which one, on and off, and how it goes. Also the
++// main picture's camera controls. Dragged by its free area; collapses to its status.
++Rectangle {
++    id: root
++
++    required property VideoCameraList cameraList
++
++    readonly property real _margin: ScreenTools.defaultFontPixelWidth
++    readonly property string _settingsKey: "CameraStreamPanel"
++    property bool _expanded: QGroundControl.loadBoolGlobalSetting(root._settingsKey + "Expanded", true)
++    property real _placeX: parseFloat(QGroundControl.loadGlobalSetting(root._settingsKey + "X", "0.3"))
++    property real _placeY: parseFloat(QGroundControl.loadGlobalSetting(root._settingsKey + "Y", "0.02"))
++    readonly property VideoCamera _mainCamera: root.cameraList.mainCamera
++
++    readonly property var _choices: {
++        const choices = []
++        const cameras = root.cameraList.cameras
++        for (let i = 0; i < cameras.count; i++) {
++            const camera = cameras.get(i)
++            if (camera && camera.enabled && camera.mainUrlValid) {
++                choices.push({ text: camera.name, camera: camera })
++            }
++        }
++        return choices
++    }
++    readonly property color _stateColor: {
++        switch (root.cameraList.streamState) {
++        case VideoCameraList.Live:
++            return qgcPal.colorGreen
++        case VideoCameraList.Failed:
++            return qgcPal.colorRed
++        case VideoCameraList.Off:
++            return qgcPal.colorGrey
++        default:
++            return qgcPal.colorOrange
++        }
++    }
++    readonly property string _stateText: {
++        switch (root.cameraList.streamState) {
++        case VideoCameraList.Live:
++            return qsTr("ON AIR")
++        case VideoCameraList.Failed:
++            return qsTr("ERROR")
++        case VideoCameraList.Off:
++            return qsTr("Stream off")
++        case VideoCameraList.WaitingForVideo:
++            return qsTr("No camera video")
++        case VideoCameraList.Reconnecting:
++            return qsTr("Reconnecting")
++        default:
++            return qsTr("Connecting")
++        }
++    }
++
++    x:              Math.max(0, Math.min(parent.width * root._placeX, parent.width - width))
++    y:              Math.max(0, Math.min(parent.height * root._placeY, parent.height - height))
++    width:          content.implicitWidth + (root._margin * 2)
++    height:         content.implicitHeight + (root._margin * 2)
++    radius:         ScreenTools.defaultBorderRadius
++    color:          qgcPal.window
++    opacity:        0.9
++    border.color:   root.cameraList.streamState === VideoCameraList.Live ? qgcPal.colorGreen : qgcPal.borderSubtle
++    border.width:   1
++
++    QGCPalette { id: qgcPal }
++
++    MouseArea {
++        anchors.fill:       parent
++        preventStealing:    true
++        cursorShape:        Qt.SizeAllCursor
++
++        property point _start
++        property point _from
++
++        onPressed: (mouse) => {
++            _start = mapToItem(root.parent, mouse.x, mouse.y)
++            _from = Qt.point(root.x, root.y)
++        }
++        onPositionChanged: (mouse) => {
++            const now = mapToItem(root.parent, mouse.x, mouse.y)
++            root._placeX = Math.max(0, Math.min(_from.x + now.x - _start.x, root.parent.width - root.width)) / root.parent.width
++            root._placeY = Math.max(0, Math.min(_from.y + now.y - _start.y, root.parent.height - root.height)) / root.parent.height
++        }
++        onReleased: {
++            QGroundControl.saveGlobalSetting(root._settingsKey + "X", root._placeX.toString())
++            QGroundControl.saveGlobalSetting(root._settingsKey + "Y", root._placeY.toString())
++        }
++    }
++
++    ColumnLayout {
++        id:         content
++        x:          root._margin
++        y:          root._margin
++        spacing:    root._margin
++
++        RowLayout {
++            spacing: root._margin
++
++            Rectangle {
++                Layout.preferredWidth:  ScreenTools.defaultFontPixelHeight * 0.8
++                Layout.preferredHeight: Layout.preferredWidth
++                radius:                 width / 2
++                color:                  root._stateColor
++            }
++
++            QGCLabel {
++                text:       root._stateText
++                font.bold:  root.cameraList.streamState === VideoCameraList.Live
++            }
++
++            QGCComboBox {
++                id:                     cameraCombo
++                Layout.preferredWidth:  ScreenTools.defaultFontPixelWidth * 18
++                visible:                root._expanded
++                enabled:                root._choices.length > 0
++                model:                  root._choices
++                textRole:               "text"
++
++                function syncIndex() {
++                    cameraCombo.currentIndex = root._choices.findIndex(choice => choice.camera === root.cameraList.streamCamera)
++                }
++
++                onActivated: (index) => {
++                    root.cameraList.streamCamera = root._choices[index].camera
++                }
++                onModelChanged:         Qt.callLater(cameraCombo.syncIndex)
++                Component.onCompleted:  cameraCombo.syncIndex()
++
++                Connections {
++                    target: root.cameraList
++
++                    function onStreamCameraChanged() {
++                        cameraCombo.syncIndex()
++                    }
++                }
++            }
++
++            QGCButton {
++                visible:    root._expanded
++                text:       qsTr("ON")
++                enabled:    !root.cameraList.streamRequested
++                onClicked:  root.cameraList.startStream()
++            }
++
++            QGCButton {
++                visible:    root._expanded
++                text:       qsTr("OFF")
++                enabled:    root.cameraList.streamRequested
++                onClicked:  root.cameraList.stopStream()
++            }
++
++            QGCCheckBoxSlider {
++                visible:    root._expanded
++                text:       qsTr("Sound")
++                checked:    root.cameraList.streamAudio
++                onClicked:  {
++                    root.cameraList.streamAudio = checked
++                    checked = Qt.binding(() => root.cameraList.streamAudio)
++                }
++            }
++
++            QGCButton {
++                small:      true
++                text:       root._expanded ? "–" : "+"
++                onClicked: {
++                    root._expanded = !root._expanded
++                    QGroundControl.saveBoolGlobalSetting(root._settingsKey + "Expanded", root._expanded)
++                }
++            }
++        }
++
++        QGCLabel {
++            Layout.maximumWidth:    ScreenTools.defaultFontPixelWidth * 60
++            visible:                text !== ""
++            text:                   root.cameraList.streamError
++            textFormat:             Text.PlainText
++            color:                  root._stateColor
++            wrapMode:               Text.Wrap
++        }
++
++        RowLayout {
++            spacing: root._margin
++            visible: root._expanded && !!root._mainCamera
++
++            QGCLabel {
++                Layout.fillWidth:   true
++                text:               root._mainCamera ? qsTr("Main picture: %1").arg(root._mainCamera.name) : ""
++                textFormat:         Text.PlainText
++                elide:              Text.ElideRight
++            }
++
++            QGCButton {
++                small:      true
++                visible:    !!root._mainCamera && root._mainCamera.audio
++                text:       root._mainCamera && root._mainCamera.listening ? qsTr("Mute") : qsTr("Listen")
++                onClicked:  root.cameraList.toggleListening(root._mainCamera)
++            }
++
++            QGCButton {
++                small:      true
++                text:       qsTr("To window")
++                onClicked:  root.cameraList.setMainCamera(null)
++            }
++        }
++    }
++}
+diff --git a/src/VideoManager/Qml/CameraUrlField.qml b/src/VideoManager/Qml/CameraUrlField.qml
+new file mode 100644
+index 0000000..a2a9c51
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraUrlField.qml
+@@ -0,0 +1,66 @@
++import QtQuick
++import QtQuick.Layouts
++
++import QGroundControl
++import QGroundControl.Controls
++
++// A labelled address: shown with its password hidden, or hidden altogether when it is a secret as a whole, until it is
++// edited or the user asks to see it.
++RowLayout {
++    id: root
++
++    property string label
++    property string url
++    property string placeholder
++    property bool valid: true
++    /// The address is a secret as a whole, as a stream link with its key.
++    property bool secret: false
++
++    signal edited(string url)
++
++    property bool _revealed: false
++
++    function _refresh() {
++        if (!field.activeFocus) {
++            field.text = (root._revealed || root.secret) ? root.url : QGroundControl.videoManager.cameraList.maskedUrl(root.url)
++        }
++    }
++
++    spacing:                ScreenTools.defaultFontPixelWidth
++    onUrlChanged:           root._refresh()
++    on_RevealedChanged:     root._refresh()
++    Component.onCompleted:  root._refresh()
++
++    QGCLabel {
++        Layout.preferredWidth:  ScreenTools.defaultFontPixelWidth * 12
++        text:                   root.label
++    }
++
++    QGCTextField {
++        id:                     field
++        Layout.fillWidth:       true
++        Layout.preferredWidth:  ScreenTools.defaultFontPixelWidth * 40
++        placeholderText:        root.placeholder
++        echoMode:               root.secret && !root._revealed ? TextInput.Password : TextInput.Normal
++        inputMethodHints:       Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText | Qt.ImhUrlCharactersOnly
++        textColor:              root.valid || root.url === "" ? qgcPal.textPrimary : qgcPal.colorRed
++
++        QGCPalette { id: qgcPal }
++
++        onActiveFocusChanged: {
++            if (field.activeFocus) {
++                field.text = root.url
++            } else {
++                root.edited(field.text)
++                root._refresh()
++            }
++        }
++        onAccepted: root.edited(field.text)
++    }
++
++    QGCButton {
++        small:      true
++        text:       root._revealed ? qsTr("Hide") : qsTr("Show")
++        onClicked:  root._revealed = !root._revealed
++    }
++}
+diff --git a/src/VideoManager/Qml/CameraWindow.qml b/src/VideoManager/Qml/CameraWindow.qml
+new file mode 100644
+index 0000000..dec3cd7
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraWindow.qml
+@@ -0,0 +1,172 @@
++import QtQuick
++
++import QGroundControl
++import QGroundControl.Controls
++
++// A network camera's picture in a window that is dragged by its picture and resized by its corner, within its parent.
++// The camera keeps the window's place.
++Rectangle {
++    id: root
++
++    required property VideoCamera camera
++    required property VideoCameraList cameraList
++
++    signal raised()
++
++    readonly property VideoStreamController _stream: root.camera.stream
++    readonly property real _margin: ScreenTools.defaultFontPixelWidth / 2
++    readonly property real _buttonSize: ScreenTools.defaultFontPixelHeight * 1.8
++    property bool _editing: false
++    property rect _edited
++    readonly property rect _place: root._editing ? root._edited : root.camera.geometry
++
++    function _beginEdit() {
++        root._edited = root.camera.geometry
++        root._editing = true
++        root.raised()
++    }
++
++    function _endEdit() {
++        if (root._editing) {
++            root.camera.geometry = root._edited
++            root._editing = false
++        }
++    }
++
++    x:              parent ? parent.width * root._place.x : 0
++    y:              parent ? parent.height * root._place.y : 0
++    width:          parent ? parent.width * root._place.width : 0
++    height:         parent ? parent.height * root._place.height : 0
++    color:          "black"
++    border.color:   root.camera.listening ? qgcPal.colorGreen : qgcPal.borderSubtle
++    border.width:   1
++    clip:           true
++
++    QGCPalette { id: qgcPal }
++
++    VideoStreamOutput {
++        anchors.fill:       parent
++        anchors.margins:    root.border.width
++        stream:             root._stream
++        visible:            root._stream.decoding || root._stream.reconnecting
++    }
++
++    // Frozen video must not pass for live.
++    VideoStatusLabel {
++        anchors.centerIn:   parent
++        maximumWidth:       root.width - (2 * root._margin)
++        text:               root._stream.reconnecting ? qsTr("VIDEO LOST - RECONNECTING") : qsTr("WAITING FOR VIDEO")
++        visible:            !root._stream.decoding
++    }
++
++    MouseArea {
++        anchors.fill:       parent
++        preventStealing:    true
++        cursorShape:        Qt.SizeAllCursor
++
++        property point _start
++        property rect _from
++
++        onPressed: (mouse) => {
++            _start = mapToItem(root.parent, mouse.x, mouse.y)
++            _from = root.camera.geometry
++            root._beginEdit()
++        }
++        onPositionChanged: (mouse) => {
++            const now = mapToItem(root.parent, mouse.x, mouse.y)
++            const x = _from.x + ((now.x - _start.x) / root.parent.width)
++            const y = _from.y + ((now.y - _start.y) / root.parent.height)
++            root._edited = Qt.rect(Math.max(0, Math.min(x, 1 - _from.width)), Math.max(0, Math.min(y, 1 - _from.height)), _from.width, _from.height)
++        }
++        onReleased:         root._endEdit()
++        onCanceled:         root._endEdit()
++        onDoubleClicked:    root.cameraList.setMainCamera(root.camera)
++    }
++
++    Rectangle {
++        anchors.left:   parent.left
++        anchors.right:  parent.right
++        anchors.top:    parent.top
++        height:         root._buttonSize
++        color:          Qt.rgba(0, 0, 0, 0.5)
++
++        QGCLabel {
++            anchors.left:           parent.left
++            anchors.right:          buttons.left
++            anchors.margins:        root._margin
++            anchors.verticalCenter: parent.verticalCenter
++            text:                   root.camera.name
++            textFormat:             Text.PlainText
++            color:                  "white"
++            elide:                  Text.ElideRight
++        }
++
++        Row {
++            id:             buttons
++            anchors.right:  parent.right
++            anchors.top:    parent.top
++
++            CameraIconButton {
++                size:       root._buttonSize
++                visible:    root.camera.audio
++                highlight:  root.camera.listening
++                icon:       root.camera.listening ? "qrc:/InstrumentValueIcons/volume-up.svg" : "qrc:/InstrumentValueIcons/volume-off.svg"
++                onClicked:  root.cameraList.toggleListening(root.camera)
++            }
++
++            // Makes the camera the main picture.
++            CameraIconButton {
++                size:       root._buttonSize
++                icon:       "qrc:/InstrumentValueIcons/screen-full.svg"
++                onClicked:  root.cameraList.setMainCamera(root.camera)
++            }
++        }
++    }
++
++    // Resize handle
++    Item {
++        anchors.right:  parent.right
++        anchors.bottom: parent.bottom
++        width:          root._buttonSize
++        height:         width
++
++        Repeater {
++            model: 3
++
++            Rectangle {
++                required property int index
++
++                x:                  parent.width - width - (root._margin / 2)
++                y:                  parent.height - (index + 1) * (parent.height / 4)
++                width:              parent.width * (0.75 - (index * 0.22))
++                height:             2
++                color:              "white"
++                opacity:            0.8
++            }
++        }
++
++        MouseArea {
++            anchors.fill:       parent
++            preventStealing:    true
++            cursorShape:        Qt.SizeFDiagCursor
++
++            property point _start
++            property rect _from
++
++            onPressed: (mouse) => {
++                _start = mapToItem(root.parent, mouse.x, mouse.y)
++                _from = root.camera.geometry
++                root._beginEdit()
++            }
++            onPositionChanged: (mouse) => {
++                const now = mapToItem(root.parent, mouse.x, mouse.y)
++                const minimum = 0.08
++                const width = _from.width + ((now.x - _start.x) / root.parent.width)
++                const height = _from.height + ((now.y - _start.y) / root.parent.height)
++                root._edited = Qt.rect(_from.x, _from.y, Math.max(minimum, Math.min(width, 1 - _from.x)), Math.max(minimum, Math.min(height, 1 - _from.y)))
++            }
++            onReleased: root._endEdit()
++            onCanceled: root._endEdit()
++        }
++    }
++}
+diff --git a/src/VideoManager/Qml/CameraWindows.qml b/src/VideoManager/Qml/CameraWindows.qml
+new file mode 100644
+index 0000000..a616602
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraWindows.qml
+@@ -0,0 +1,45 @@
++pragma ComponentBehavior: Bound
++
++import QtQuick
++
++import QGroundControl
++import QGroundControl.Controls
++
++// The listed network cameras over the Fly View: a window for each one that is on and isn't the main picture, and the
++// panel that sends one of them on to a server.
++Item {
++    id: root
++
++    property VideoCameraList cameraList: QGroundControl.videoManager.cameraList
++
++    property int _topZ: 0
++
++    Repeater {
++        model: root.cameraList.cameras
++
++        Loader {
++            id: windowLoader
++
++            required property var object
++            readonly property VideoCamera camera: windowLoader.object as VideoCamera
++
++            anchors.fill: parent
++            active: !!windowLoader.camera && windowLoader.camera.enabled && windowLoader.camera.mainUrlValid && !windowLoader.camera.mainPicture
++
++            // The loader gives its item its own size, the view's, within which the window moves.
++            sourceComponent: Item {
++                CameraWindow {
++                    camera:     windowLoader.camera
++                    cameraList: root.cameraList
++                    onRaised:   windowLoader.z = ++root._topZ
++                }
++            }
++        }
++    }
++
++    CameraStreamPanel {
++        cameraList: root.cameraList
++        visible:    root.cameraList.cameras.count > 0 && !QGroundControl.videoManager.fullScreen
++        z:          root._topZ + 1
++    }
++}
+diff --git a/src/VideoManager/Receiver/VideoReceiver.h b/src/VideoManager/Receiver/VideoReceiver.h
+index 125f8ba..e6ed9f0 100644
+--- a/src/VideoManager/Receiver/VideoReceiver.h
++++ b/src/VideoManager/Receiver/VideoReceiver.h
+@@ -2,6 +2,7 @@
+ 
+ #include <chrono>
+ #include <cstdint>
++#include <memory>
+ 
+ #include <QtCore/QByteArray>
+ #include <QtCore/QObject>
+@@ -18,6 +19,7 @@
+ class QQuickItem;
+ class QVideoFrame;
+ class QVideoSink;
++class StreamTap;
+ 
+ /// One video source: a network stream, which a backend's receiver connects to at the config's URI, or a local camera
+ /// (UVCCameraController), which the URI names. Shows it in a QML VideoOutput, records it and takes its screenshots.
+@@ -68,6 +70,8 @@ class VideoReceiver : public QObject
+         int softwareDecoderThreads = 1;
+         /// Reconnect with backoff after a failure. Applies at once; changing any other field restarts the stream.
+         bool autoReconnect = true;
++        /// Gets what arrives, and mutes the audio: only the GStreamer receiver feeds it. Null for none.
++        std::shared_ptr<StreamTap> tap;
+ 
+         /// @p other describes the stream this one does: they differ in autoReconnect at most.
+         bool sameStreamAs(const Config& other) const
+diff --git a/src/VideoManager/Streams/VideoStreamController.cc b/src/VideoManager/Streams/VideoStreamController.cc
+index d5ca963..b0d71b4 100644
+--- a/src/VideoManager/Streams/VideoStreamController.cc
++++ b/src/VideoManager/Streams/VideoStreamController.cc
+@@ -281,7 +281,11 @@ std::optional<VideoReceiver::Config> VideoStreamController::_resolvedConfig() co
+         config.uri = _camera;
+         return config;
+     }
+-    return VideoStreamResolver::resolve(VideoStreamResolver::snapshot(_videoSettings), _streamInfo, _role);
++    std::optional<VideoReceiver::Config> config = VideoStreamResolver::resolve(VideoStreamResolver::snapshot(_videoSettings), _streamInfo, _role);
++    if (_configFilter) {
++        _configFilter(*this, config);
++    }
++    return config;
+ }
+ 
+ VideoReceiver::DisplayConfig VideoStreamController::_resolvedDisplayConfig() const
+diff --git a/src/VideoManager/Streams/VideoStreamController.h b/src/VideoManager/Streams/VideoStreamController.h
+index e01ed44..39f6492 100644
+--- a/src/VideoManager/Streams/VideoStreamController.h
++++ b/src/VideoManager/Streams/VideoStreamController.h
+@@ -1,7 +1,9 @@
+ #pragma once
+ 
+ #include <chrono>
++#include <functional>
+ #include <optional>
++#include <utility>
+ 
+ #include <QtCore/QObject>
+ #include <QtCore/QPointer>
+@@ -120,6 +122,11 @@ class VideoStreamController : public QObject
+     /// none. The stream settings aren't a camera's: its config changes with the camera alone.
+     void setCamera(const QString& camera);
+ 
++    /// Runs on every config the source resolves, and may change it, give one or take it away.
++    using ConfigFilter = std::function<void(const VideoStreamController& source, std::optional<VideoReceiver::Config>& config)>;
++
++    void setConfigFilter(ConfigFilter filter) { _configFilter = std::move(filter); }
++
+     /// The stream plays while it is enabled and configured().
+     void setEnabled(bool enabled);
+ 
+@@ -256,6 +263,7 @@ class VideoStreamController : public QObject
+     bool _hasOwnReceiver = false;
+     QPointer<QGCVideoStreamInfo> _streamInfo;
+     QString _camera;
++    ConfigFilter _configFilter;
+     QPointer<QQuickItem> _videoOutput;
+     bool _displaySuspended = false;
+     /// The URI the receiver was last configured with.
+diff --git a/src/VideoManager/Streams/VideoStreamResolver.cc b/src/VideoManager/Streams/VideoStreamResolver.cc
+index fded191..1ee6d0b 100644
+--- a/src/VideoManager/Streams/VideoStreamResolver.cc
++++ b/src/VideoManager/Streams/VideoStreamResolver.cc
+@@ -154,6 +154,14 @@ std::optional<VideoReceiver::Config> VideoStreamResolver::resolve(const Settings
+         return std::nullopt;
+     }
+ 
++    VideoReceiver::Config config = configFor(settings, uri);
++    // One stream heard at a time: the tiles stay silent.
++    config.audio = settings.audio && (role == Role::Primary);
++    return config;
++}
++
++VideoReceiver::Config VideoStreamResolver::configFor(const Settings& settings, const QString& uri)
++{
+     VideoReceiver::Config config;
+     config.uri = uri;
+     // Only RTSP's stall timeout is a setting: the other streams keep the receiver's default.
+@@ -162,8 +170,6 @@ std::optional<VideoReceiver::Config> VideoStreamResolver::resolve(const Settings
+     }
+     config.lowLatency = settings.lowLatency;
+     config.rtpJitterLatencyMs = settings.rtpJitterLatencyMs;
+-    // One stream heard at a time: the tiles stay silent.
+-    config.audio = settings.audio && (role == Role::Primary);
+     config.softwareDecoderThreads = settings.softwareDecoderThreads;
+     config.autoReconnect = settings.autoReconnect;
+     return config;
+diff --git a/src/VideoManager/Streams/VideoStreamResolver.h b/src/VideoManager/Streams/VideoStreamResolver.h
+index 93a10be..8940bed 100644
+--- a/src/VideoManager/Streams/VideoStreamResolver.h
++++ b/src/VideoManager/Streams/VideoStreamResolver.h
+@@ -59,6 +59,9 @@ Settings snapshot(VideoSettings* videoSettings);
+ /// arguments: a camera's stream never changes the user's settings.
+ std::optional<VideoReceiver::Config> resolve(const Settings& settings, const QGCVideoStreamInfo* streamInfo, Role role);
+ 
++/// The config for the stream at @p uri with what @p settings say of every stream; without audio.
++VideoReceiver::Config configFor(const Settings& settings, const QString& uri);
++
+ /// Width over height the picture of the source of @p role is stretched to; 0 for the video's own. Only the manually
+ /// configured stream has one: a camera says what its streams are.
+ double forcedAspectRatio(const Settings& settings, const QGCVideoStreamInfo* streamInfo, Role role);
+diff --git a/src/VideoManager/VideoManager.cc b/src/VideoManager/VideoManager.cc
+index 8f71392..0a22fbe 100644
+--- a/src/VideoManager/VideoManager.cc
++++ b/src/VideoManager/VideoManager.cc
+@@ -23,6 +23,7 @@
+ #include "UVCDevices.h"
+ #include "VideoBackend.h"
+ #include "VideoBackendInit.h"
++#include "VideoCameraList.h"
+ #include "VideoReceiver.h"
+ #include "VideoRecordingService.h"
+ #include "VideoSettings.h"
+@@ -58,6 +59,7 @@ VideoManager::VideoManager(QObject* parent)
+     : QObject(parent)
+     , _videoSettings(SettingsManager::instance()->videoSettings())
+     , _uvcCamera(new UVCCameraController(this))
++    , _cameraList(new VideoCameraList(_videoSettings, this))
+     , _primaryStream(new VideoStreamController(VideoStreamController::Role::Primary, _videoSettings, this))
+     , _thermalStream(new VideoStreamController(VideoStreamController::Role::Thermal, _videoSettings, this))
+     , _cameraSource(new VideoStreamController(VideoStreamController::Role::Camera, _videoSettings, this, _uvcCamera))
+@@ -124,10 +126,16 @@ void VideoManager::_onApplicationStateChanged(Qt::ApplicationState state)
+     for (VideoStreamController* source : std::as_const(_sources)) {
+         source->setDisplaySuspended(suspended);
+     }
++    _cameraList->setDisplaySuspended(suspended);
+ }
+ 
+ void VideoManager::_connectSource(VideoStreamController* source)
+ {
++    source->setConfigFilter([this](const VideoStreamController& stream, std::optional<VideoReceiver::Config>& config) {
++        if ((stream.role() == VideoStreamController::Role::Primary) && config) {
++            _cameraList->configurePrimary(*config);
++        }
++    });
+     (void) connect(source, &VideoStreamController::decodingChanged, this, [this, source] {
+         if (source == _primaryStream) {
+             emit decodingChanged();
+@@ -206,6 +214,7 @@ void VideoManager::_connectSettings()
+         for (VideoStreamController* source : std::as_const(_sources)) {
+             source->scheduleApply();
+         }
++        _cameraList->scheduleApply();
+     };
+     for (Fact* const fact :
+          {_videoSettings->videoSource(), _videoSettings->udpUrl(), _videoSettings->tcpUrl(), _videoSettings->rtspUrl(), _videoSettings->rtspTimeout(),
+@@ -240,6 +249,7 @@ void VideoManager::_connectSettings()
+             for (VideoStreamController* source : std::as_const(_sources)) {
+                 source->setReceiver(nullptr);
+             }
++            _cameraList->releaseReceivers();
+         }
+         if (_backendInit->isFinished() && _hasMainWindow) {
+             _createVideoReceivers();
+@@ -358,6 +368,7 @@ void VideoManager::_createVideoReceivers()
+         }
+         source->setReceiver(receiver);
+     }
++    _cameraList->createReceivers(_receiverFactory);
+ }
+ 
+ void VideoManager::_restartSources()
+@@ -365,6 +376,7 @@ void VideoManager::_restartSources()
+     for (VideoStreamController* source : std::as_const(_sources)) {
+         source->restart();
+     }
++    _cameraList->restart();
+ }
+ 
+ void VideoManager::cleanup()
+@@ -378,6 +390,7 @@ void VideoManager::cleanup()
+     for (VideoStreamController* source : std::as_const(_sources)) {
+         source->shutDown();
+     }
++    _cameraList->shutDown();
+ }
+ 
+ void VideoManager::startVideo()
+@@ -399,6 +412,7 @@ void VideoManager::stopVideo()
+     for (VideoStreamController* source : std::as_const(_sources)) {
+         source->stop();
+     }
++    _cameraList->stop();
+ }
+ 
+ void VideoManager::startRecording(const QString& baseName)
+@@ -586,6 +600,7 @@ void VideoManager::_updateStateNow()
+     for (VideoStreamController* source : std::as_const(_sources)) {
+         source->setEnabled(streamWanted && !_videoStopped && ((source != _thermalStream) || !cameraOnMain));
+     }
++    _cameraList->update(streamWanted && !_videoStopped, autoStreamConfigured);
+     // Once the sources are enabled or not, which tells whether the one that plays a thermal stream wants it.
+     _nameExtraStreams();
+     // After the extra streams: they leave the display first.
+@@ -800,4 +815,5 @@ void VideoManager::_reconnectStreams()
+     for (VideoStreamController* source : std::as_const(_sources)) {
+         source->reconnectNow();
+     }
++    _cameraList->reconnectNow();
+ }
+diff --git a/src/VideoManager/VideoManager.h b/src/VideoManager/VideoManager.h
+index 7e1d433..d14d5ac 100644
+--- a/src/VideoManager/VideoManager.h
++++ b/src/VideoManager/VideoManager.h
+@@ -16,6 +16,7 @@ class QGCVideoStreamInfo;
+ class QQuickWindow;
+ class UVCCameraController;
+ class VideoBackendInit;
++class VideoCameraList;
+ class VideoReceiver;
+ class VideoRecordingService;
+ class VideoSettings;
+@@ -47,11 +48,14 @@ class VideoManager : public QObject
+     QML_ELEMENT
+     QML_UNCREATABLE("")
+     Q_MOC_INCLUDE("UVCCameraController.h")
++    Q_MOC_INCLUDE("VideoCameraList.h")
+     Q_MOC_INCLUDE("VideoStreamController.h")
+ 
+     // clang-format off
+     Q_PROPERTY(VideoStreamController* thermalStream     READ thermalStream     CONSTANT FINAL)
+     Q_PROPERTY(UVCCameraController*   uvcCamera         READ uvcCamera         CONSTANT FINAL)
++    /// The network cameras the user listed, each in a window of its own.
++    Q_PROPERTY(VideoCameraList*       cameraList        READ cameraList        CONSTANT FINAL)
+     /// VideoStreamController::kIdleGrace in milliseconds, for the row of tiles.
+     Q_PROPERTY(int                    idleSourceGraceMs READ idleSourceGraceMs CONSTANT FINAL)
+ 
+@@ -151,6 +155,8 @@ class VideoManager : public QObject
+ 
+     UVCCameraController* uvcCamera() const { return _uvcCamera; }
+ 
++    VideoCameraList* cameraList() const { return _cameraList; }
++
+     bool autoStreamConfigured() const { return _autoStreamConfigured; }
+ 
+     bool decoding() const;
+@@ -260,6 +266,7 @@ class VideoManager : public QObject
+     VideoSettings* const _videoSettings;
+     /// The camera source's receiver.
+     UVCCameraController* const _uvcCamera;
++    VideoCameraList* const _cameraList;
+     VideoStreamController* _primaryStream;
+     VideoStreamController* const _thermalStream;
+     VideoStreamController* const _cameraSource;
+diff --git a/tools/setup/gstreamer/config.py b/tools/setup/gstreamer/config.py
+index 7c83442..1893c17 100644
+--- a/tools/setup/gstreamer/config.py
++++ b/tools/setup/gstreamer/config.py
+@@ -80,11 +80,13 @@ PLUGIN_OPTIONS = {
+     "videotestsrc": "gst-plugins-base:videotestsrc",
+     "audioparsers": "gst-plugins-good:audioparsers",
+     "autodetect": "gst-plugins-good:autodetect",
++    "flv": "gst-plugins-good:flv",
+     "isomp4": "gst-plugins-good:isomp4",
+     "jpeg": "gst-plugins-good:jpeg",
+     "matroska": "gst-plugins-good:matroska",
+     "osxaudio": "gst-plugins-good:osxaudio",
+     "pulseaudio": "gst-plugins-good:pulse",
++    "rtmp2": "gst-plugins-bad:rtmp2",
+     "rtp": "gst-plugins-good:rtp",
+     "rtpmanager": "gst-plugins-good:rtpmanager",
+     "rtsp": "gst-plugins-good:rtsp",

@@ -71,6 +71,13 @@ jobs:
       - name: Build
         uses: ./.github/actions/cmake-build
 
+      - name: Boot test
+        uses: ./.github/actions/verify-executable
+        with:
+          binary-path: ${{ runner.temp }}/build/Release/QGroundControl.exe
+          type: exe
+          build-dir: ${{ runner.temp }}/build
+
       - name: Create installer
         uses: ./.github/actions/cmake-build
         with:

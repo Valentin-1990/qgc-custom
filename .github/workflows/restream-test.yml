@@ -1,0 +1,64 @@
+name: Restream test
+
+# Runs the stream's code against a local RTMP server.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/restream-test.yml'
+      - 'patches/**'
+      - 'tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  QGC_COMMIT: 5e0e5bdc51b6358464b9ccc996629122f93fd1ef
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: mavlink/qgroundcontrol
+          ref: ${{ env.QGC_COMMIT }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          path: _custom
+          persist-credentials: false
+      - name: Apply patches
+        run: for p in _custom/patches/*.patch; do git apply --whitespace=nowarn "$p"; done
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qt6-base-dev cmake g++ pkg-config ffmpeg openssl glib-networking \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+      - name: Build
+        run: |
+          cmake -S _custom/tests -B build-test -DQGC_SOURCE="$PWD"
+          cmake --build build-test -j4
+      - name: Test
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          mkdir run && cd run
+          gh release download -R bluenviron/mediamtx --pattern '*linux_amd64.tar.gz'
+          tar xzf *.tar.gz mediamtx
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt -days 2 -subj /CN=localhost
+          cat > mediamtx.yml <<'Y'
+          rtmpEncryption: optional
+          rtmpServerKey: server.key
+          rtmpServerCert: server.crt
+          hls: no
+          webrtc: no
+          srt: no
+          paths:
+            all_others:
+          Y
+          ../build-test/restream_test
