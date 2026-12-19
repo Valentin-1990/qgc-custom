@@ -8,3 +8,4 @@ Write-Host "--- server has: $probe"
 Drag 150 500 500 400
 Shot '4-dragged'
 Click 26 50; Start-Sleep 2; Shot '5-menu'
+Click 65 241; Start-Sleep 3; Shot '6-settings'

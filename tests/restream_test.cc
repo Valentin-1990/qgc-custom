@@ -57,6 +57,9 @@ GstElement* camera(const std::shared_ptr<StreamTap>& tap, const char* encoder, i
             gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, [](GstPad*, GstPadProbeInfo*, gpointer) { ++frames; return GST_PAD_PROBE_OK; }, nullptr, nullptr);
         }
         StreamTap::attach(tap, pad, (*name == 'v') ? StreamTap::Media::Video : StreamTap::Media::Audio);
+        if (*name == 'a') {
+            StreamTap::attachMute(tap, pad);
+        }
         gst_object_unref(pad);
         gst_object_unref(element);
     }

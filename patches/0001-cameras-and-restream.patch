@@ -965,6 +965,92 @@ index 806c72a..5da1770 100644
          Pipeline/TeeBranchHead.cc
          Pipeline/TeeBranchHead.h
          # Sink: the Qt side of qgcqvideosink (Sink/gstqgc is in QGCGStreamer).
+diff --git a/src/VideoManager/GStreamer/Pipeline/AudioBranch.cc b/src/VideoManager/GStreamer/Pipeline/AudioBranch.cc
+index 4a61fa2..0c58e0e 100644
+--- a/src/VideoManager/GStreamer/Pipeline/AudioBranch.cc
++++ b/src/VideoManager/GStreamer/Pipeline/AudioBranch.cc
+@@ -7,6 +7,7 @@
+ #include "GStreamerHelpers.h"
+ #include "GstScoped.h"
+ #include "GstVideoReceiver.h"
++#include "StreamTap.h"
+ 
+ namespace {
+ 
+@@ -64,7 +65,7 @@ GstFlowReturn chainAudioListIgnoringFlow(GstPad* pad, GstObject* parent, GstBuff
+ 
+ /// The player's bin: a "sink" ghost pad on its queue, whose pushes always succeed. Null, logged, when an element is
+ /// missing.
+-GStreamer::GstElementPtr buildAudioPlayer(const char* sinkFactory)
++GStreamer::GstElementPtr buildAudioPlayer(const char* sinkFactory, const std::shared_ptr<StreamTap>& tap)
+ {
+     GStreamer::GstElementPtr queue = GStreamer::makeElement("queue");
+     GStreamer::GstElementPtr decoder = GStreamer::makeElement("decodebin");
+@@ -99,6 +100,9 @@ GStreamer::GstElementPtr buildAudioPlayer(const char* sinkFactory)
+         return nullptr;
+     }
+ 
++    const GStreamer::GstPadPtr decoded = GStreamer::adoptPad(gst_element_get_static_pad(binConvert, "sink"));
++    StreamTap::attachMute(tap, decoded.get());
++
+     const GStreamer::GstPadPtr queueSink = GStreamer::adoptPad(gst_element_get_static_pad(binQueue, "sink"));
+     GstPad* const ghost = gst_ghost_pad_new("sink", queueSink.get());
+     if (!ghost || !gst_element_add_pad(bin.get(), ghost)) {
+@@ -135,15 +139,16 @@ bool startAudioElement(GstElement* pipeline, GStreamer::GstElementPtr element, G
+ 
+ }  // namespace
+ 
+-AudioBranch::AudioBranch(GstElement* pipeline, const QString& redactedUri, const char* sinkFactory)
++AudioBranch::AudioBranch(GstElement* pipeline, const QString& redactedUri, const char* sinkFactory, std::shared_ptr<StreamTap> tap)
+     : _pipeline(pipeline)
+     , _redactedUri(redactedUri)
+     , _sinkFactory(sinkFactory)
++    , _tap(std::move(tap))
+ {}
+ 
+ bool AudioBranch::link(GstPad* pad)
+ {
+-    if (GStreamer::GstElementPtr player = buildAudioPlayer(_sinkFactory)) {
++    if (GStreamer::GstElementPtr player = buildAudioPlayer(_sinkFactory, _tap)) {
+         if (startAudioElement(_pipeline, std::move(player), pad)) {
+             qCDebug(GstVideoReceiverLog) << "Playing the audio of" << _redactedUri;
+             return true;
+diff --git a/src/VideoManager/GStreamer/Pipeline/AudioBranch.h b/src/VideoManager/GStreamer/Pipeline/AudioBranch.h
+index 0d3bf6a..4f57fc1 100644
+--- a/src/VideoManager/GStreamer/Pipeline/AudioBranch.h
++++ b/src/VideoManager/GStreamer/Pipeline/AudioBranch.h
+@@ -1,9 +1,13 @@
+ #pragma once
+ 
++#include <memory>
++
+ #include <gst/gst.h>
+ 
+ #include <QtCore/QString>
+ 
++class StreamTap;
++
+ /// \brief Plays an RTSP stream's audio: the source bin's audio pad ! queue ! decodebin ! audioconvert ! audioresample
+ /// ! audio sink, in a bin of its own marked GStreamer::PipelineBranch::Audio.
+ ///
+@@ -21,8 +25,8 @@
+ class AudioBranch
+ {
+ public:
+-    /// @p sinkFactory: the audio sink's element factory.
+-    AudioBranch(GstElement* pipeline, const QString& redactedUri, const char* sinkFactory = "autoaudiosink");
++    /// @p sinkFactory: the audio sink's element factory. @p tap, if any, mutes the player.
++    AudioBranch(GstElement* pipeline, const QString& redactedUri, const char* sinkFactory = "autoaudiosink", std::shared_ptr<StreamTap> tap = nullptr);
+ 
+     AudioBranch(const AudioBranch&) = delete;
+     AudioBranch& operator=(const AudioBranch&) = delete;
+@@ -39,5 +43,6 @@ class AudioBranch
+     GstElement* _pipeline;
+     const QString _redactedUri;
+     const char* const _sinkFactory;
++    const std::shared_ptr<StreamTap> _tap;
+     bool _failed = false;
+ };
 diff --git a/src/VideoManager/GStreamer/Pipeline/GstReceiverWorker.cc b/src/VideoManager/GStreamer/Pipeline/GstReceiverWorker.cc
 index c0178b7..a307d8c 100644
 --- a/src/VideoManager/GStreamer/Pipeline/GstReceiverWorker.cc
@@ -978,7 +1064,7 @@ index c0178b7..a307d8c 100644
      };
      _session = new PipelineSession(settings, *this, _watchdog, _dotDumper, this);
 diff --git a/src/VideoManager/GStreamer/Pipeline/PipelineSession.cc b/src/VideoManager/GStreamer/Pipeline/PipelineSession.cc
-index eedb49a..1296a26 100644
+index eedb49a..5dee019 100644
 --- a/src/VideoManager/GStreamer/Pipeline/PipelineSession.cc
 +++ b/src/VideoManager/GStreamer/Pipeline/PipelineSession.cc
 @@ -12,6 +12,7 @@
@@ -997,6 +1083,15 @@ index eedb49a..1296a26 100644
  
      const BranchContext context{
          .pipeline = _pipeline.get(),
+@@ -203,7 +205,7 @@ std::optional<PipelineSession::Failure> PipelineSession::start()
+     sourceConfig.rtspTcpTimeout = _settings.timings.rtspTcpTimeout;
+     sourceConfig.audio = _settings.audio;
+     if (_settings.audio) {
+-        _audio = std::make_unique<AudioBranch>(_pipeline.get(), _settings.redactedUri);
++        _audio = std::make_unique<AudioBranch>(_pipeline.get(), _settings.redactedUri, "autoaudiosink", _settings.tap);
+     }
+     // Floating: the pipeline takes it over.
+     _source = GStreamer::SourceFactory::create(_settings.uri, sourceConfig);
 @@ -496,6 +498,7 @@ void PipelineSession::_linkSourcePad(GstPad* pad)
  void PipelineSession::_linkAudioPad(GstPad* pad)
  {
@@ -1601,10 +1696,10 @@ index 0000000..0b43c8b
 +};
 diff --git a/src/VideoManager/GStreamer/Pipeline/StreamTap.cc b/src/VideoManager/GStreamer/Pipeline/StreamTap.cc
 new file mode 100644
-index 0000000..a065b8a
+index 0000000..a1dd543
 --- /dev/null
 +++ b/src/VideoManager/GStreamer/Pipeline/StreamTap.cc
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,68 @@
 +#include "StreamTap.h"
 +
 +#include <utility>
@@ -1619,12 +1714,21 @@ index 0000000..a065b8a
 +
 +void StreamTap::attach(std::shared_ptr<StreamTap> tap, GstPad* pad, Media media)
 +{
++    _addProbe(std::move(tap), pad, (media == Media::Video) ? _videoProbe : _audioProbe);
++}
++
++void StreamTap::attachMute(std::shared_ptr<StreamTap> tap, GstPad* pad)
++{
++    _addProbe(std::move(tap), pad, _muteProbe);
++}
++
++void StreamTap::_addProbe(std::shared_ptr<StreamTap> tap, GstPad* pad, GstPadProbeCallback callback)
++{
 +    if (!tap || !pad) {
 +        return;
 +    }
 +    (void) gst_pad_add_probe(
-+        pad, static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST), (media == Media::Video) ? _videoProbe : _audioProbe,
-+        new std::shared_ptr<StreamTap>(std::move(tap)), [](gpointer data) { delete static_cast<std::shared_ptr<StreamTap>*>(data); });
++        pad, static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST), callback, new std::shared_ptr<StreamTap>(std::move(tap)), [](gpointer data) { delete static_cast<std::shared_ptr<StreamTap>*>(data); });
 +}
 +
 +void StreamTap::_publish(Media media, GstPad* pad, GstPadProbeInfo* info)
@@ -1656,16 +1760,20 @@ index 0000000..a065b8a
 +
 +GstPadProbeReturn StreamTap::_audioProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data)
 +{
-+    StreamTap& tap = **static_cast<std::shared_ptr<StreamTap>*>(data);
-+    tap._publish(Media::Audio, pad, info);
-+    return tap._muted ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
++    (*static_cast<std::shared_ptr<StreamTap>*>(data))->_publish(Media::Audio, pad, info);
++    return GST_PAD_PROBE_OK;
++}
++
++GstPadProbeReturn StreamTap::_muteProbe(GstPad* /*pad*/, GstPadProbeInfo* /*info*/, gpointer data)
++{
++    return (*static_cast<std::shared_ptr<StreamTap>*>(data))->_muted ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
 +}
 diff --git a/src/VideoManager/GStreamer/Pipeline/StreamTap.h b/src/VideoManager/GStreamer/Pipeline/StreamTap.h
 new file mode 100644
-index 0000000..086f6d7
+index 0000000..ca014c5
 --- /dev/null
 +++ b/src/VideoManager/GStreamer/Pipeline/StreamTap.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,66 @@
 +#pragma once
 +
 +#include <atomic>
@@ -1716,11 +1824,17 @@ index 0000000..086f6d7
 +    /// Probes @p pad, which carries @p media, for as long as the pad lives. @p tap is kept alive until then.
 +    static void attach(std::shared_ptr<StreamTap> tap, GstPad* pad, Media media);
 +
++    /// Has @p pad drop its buffers while the tap is muted. For a pad behind the audio's decoder: a decodebin that gets
++    /// no data never finishes its state change, which holds the whole pipeline, the picture included.
++    static void attachMute(std::shared_ptr<StreamTap> tap, GstPad* pad);
++
 +private:
 +    void _publish(Media media, GstPad* pad, GstPadProbeInfo* info);
 +
 +    static GstPadProbeReturn _videoProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data);
 +    static GstPadProbeReturn _audioProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data);
++    static GstPadProbeReturn _muteProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data);
++    static void _addProbe(std::shared_ptr<StreamTap> tap, GstPad* pad, GstPadProbeCallback callback);
 +
 +    std::mutex _mutex;
 +    Consumer* _consumer = nullptr;
@@ -2217,10 +2331,10 @@ index 0000000..a2a9c51
 +}
 diff --git a/src/VideoManager/Qml/CameraWindow.qml b/src/VideoManager/Qml/CameraWindow.qml
 new file mode 100644
-index 0000000..dec3cd7
+index 0000000..c3339ee
 --- /dev/null
 +++ b/src/VideoManager/Qml/CameraWindow.qml
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,178 @@
 +import QtQuick
 +
 +import QGroundControl
@@ -2254,6 +2368,12 @@ index 0000000..dec3cd7
 +            root.camera.geometry = root._edited
 +            root._editing = false
 +        }
++    }
++
++    function _makeMainPicture() {
++        // The Fly View's setting for which of the map and the video is the large one: the user wants to see the video.
++        QGroundControl.saveBoolGlobalSetting("MainFlyWindowIsMap", false)
++        root.cameraList.setMainCamera(root.camera)
 +    }
 +
 +    x:              parent ? parent.width * root._place.x : 0
@@ -2303,7 +2423,7 @@ index 0000000..dec3cd7
 +        }
 +        onReleased:         root._endEdit()
 +        onCanceled:         root._endEdit()
-+        onDoubleClicked:    root.cameraList.setMainCamera(root.camera)
++        onDoubleClicked:    root._makeMainPicture()
 +    }
 +
 +    Rectangle {
@@ -2341,7 +2461,7 @@ index 0000000..dec3cd7
 +            CameraIconButton {
 +                size:       root._buttonSize
 +                icon:       "qrc:/InstrumentValueIcons/screen-full.svg"
-+                onClicked:  root.cameraList.setMainCamera(root.camera)
++                onClicked:  root._makeMainPicture()
 +            }
 +        }
 +    }
