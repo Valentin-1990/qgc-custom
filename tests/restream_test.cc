@@ -41,13 +41,13 @@ bool waitFor(const std::function<bool()>& condition, int ms)
     return true;
 }
 
-GstElement* camera(const std::shared_ptr<StreamTap>& tap, const char* encoder, int size = 320)
+GstElement* camera(const std::shared_ptr<StreamTap>& tap, const char* encoder, int size = 320, const char* payloader = "rtppcmapay")
 {
     const QByteArray text = QStringLiteral("videotestsrc is-live=true ! video/x-raw,width=%1,height=240,framerate=25/1 ! %2 "
                                            "! identity name=v ! fakesink sync=false async=false "
-                                           "audiotestsrc is-live=true samplesperbuffer=160 ! audio/x-raw,rate=8000,channels=1 ! alawenc ! rtppcmapay "
+                                           "audiotestsrc is-live=true samplesperbuffer=160 ! audio/x-raw,rate=8000,channels=1 ! alawenc ! %3 "
                                            "! identity name=a ! fakesink name=heard signal-handoffs=true sync=false async=false")
-                                .arg(size).arg(QLatin1String(encoder)).toUtf8();
+                                .arg(size).arg(QLatin1String(encoder), QLatin1String(payloader)).toUtf8();
     GstElement* const pipeline = gst_parse_launch(text.constData(), nullptr);
     check(pipeline != nullptr, "camera pipeline");
     for (const char* const name : {"v", "a"}) {
@@ -178,6 +178,12 @@ int main(int argc, char** argv)
         check(packets > 5, "heard once unmuted");
         gst_object_unref(heard);
 
+        stopCamera(source);
+        source = camera(tap, kH264, 320, "rtppcmapay ! capssetter replace=true caps=\"application/x-rtp,media=audio,clock-rate=8000,encoding-name=NOSUCHCODEC,payload=99\"");
+        out.start(tap, url, true);
+        check(waitFor([&] { return out.state() == State::Live; }, 20000) && !out.errorText().isEmpty(), "goes without sound that can't be decoded, and says so");
+        check(probe().contains("h264"), "server has that stream");
+        out.stop();
         stopCamera(source);
         source = camera(tap, kH264);
         out.start(tap, url, false);

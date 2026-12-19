@@ -21,6 +21,10 @@ jobs:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: windows-2022
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sound: [decoder, no-decoder]
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -38,12 +42,15 @@ jobs:
       - name: Run
         shell: pwsh
         run: |
+          if ('${{ matrix.sound }}' -eq 'no-decoder') {
+            Get-ChildItem "$env:ProgramFiles" -Recurse -Filter gstalaw.dll | Remove-Item -Verbose
+          }
           Copy-Item tests\ui_steps.ps1 steps.ps1
           .\tests\ui_test.ps1
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ui-shots
+          name: ui-shots-${{ matrix.sound }}
           path: |
             shots
             *.log

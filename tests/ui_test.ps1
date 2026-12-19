@@ -71,3 +71,4 @@ Write-Host '--- qgc'; Get-Content qgc.log, err.log -ErrorAction SilentlyContinue
 Write-Host "--- ini"; (Get-Content $ini | Select-String 'geometry|streamUrl|rtspUrl|videoSource').Line
 Write-Host "alive: $(-not $p.HasExited)"
 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+Exit 0

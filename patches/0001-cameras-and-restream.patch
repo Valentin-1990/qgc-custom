@@ -1,8 +1,16 @@
 diff --git a/.github/build-config.json b/.github/build-config.json
-index 6dd6e82..058ae8b 100644
+index 6dd6e82..3fb86cb 100644
 --- a/.github/build-config.json
 +++ b/.github/build-config.json
-@@ -53,6 +53,7 @@
+@@ -46,6 +46,7 @@
+     },
+     "plugins": {
+       "common": [
++        "alaw",
+         "app",
+         "audioconvert",
+         "audioparsers",
+@@ -53,15 +54,18 @@
          "autodetect",
          "coreelements",
          "coretracers",
@@ -10,7 +18,10 @@ index 6dd6e82..058ae8b 100644
          "isomp4",
          "jpeg",
          "jpegformat",
-@@ -62,6 +63,7 @@
+         "libav",
+         "matroska",
+         "mpegtsdemux",
++        "mulaw",
          "opengl",
          "openh264",
          "playback",
@@ -966,7 +977,7 @@ index 806c72a..5da1770 100644
          Pipeline/TeeBranchHead.h
          # Sink: the Qt side of qgcqvideosink (Sink/gstqgc is in QGCGStreamer).
 diff --git a/src/VideoManager/GStreamer/Pipeline/AudioBranch.cc b/src/VideoManager/GStreamer/Pipeline/AudioBranch.cc
-index 4a61fa2..0c58e0e 100644
+index 4a61fa2..76f92a5 100644
 --- a/src/VideoManager/GStreamer/Pipeline/AudioBranch.cc
 +++ b/src/VideoManager/GStreamer/Pipeline/AudioBranch.cc
 @@ -7,6 +7,7 @@
@@ -986,7 +997,17 @@ index 4a61fa2..0c58e0e 100644
  {
      GStreamer::GstElementPtr queue = GStreamer::makeElement("queue");
      GStreamer::GstElementPtr decoder = GStreamer::makeElement("decodebin");
-@@ -99,6 +100,9 @@ GStreamer::GstElementPtr buildAudioPlayer(const char* sinkFactory)
+@@ -88,6 +89,9 @@ GStreamer::GstElementPtr buildAudioPlayer(const char* sinkFactory)
+         decoder.get(), "pad-added", G_CALLBACK(linkDecodedAudio), gst_object_ref(convert.get()), [](gpointer element, GClosure*) { gst_object_unref(element); }, GConnectFlags(0));
+ 
+     GStreamer::GstElementPtr bin = GStreamer::adoptFloating(gst_bin_new("audio"));
++    // Keeps the bin's state changes from the pipeline: a decodebin that finds no decoder never finishes its own, and
++    // the pipeline would wait for it with the picture stopped.
++    g_object_set(bin.get(), "async-handling", TRUE, nullptr);
+     GstElement* const binQueue = GStreamer::addToBin(bin.get(), std::move(queue), "audio queue");
+     GstElement* const binDecoder = GStreamer::addToBin(bin.get(), std::move(decoder), "decodebin");
+     GstElement* const binConvert = GStreamer::addToBin(bin.get(), std::move(convert), "audioconvert");
+@@ -99,6 +103,9 @@ GStreamer::GstElementPtr buildAudioPlayer(const char* sinkFactory)
          return nullptr;
      }
  
@@ -996,7 +1017,7 @@ index 4a61fa2..0c58e0e 100644
      const GStreamer::GstPadPtr queueSink = GStreamer::adoptPad(gst_element_get_static_pad(binQueue, "sink"));
      GstPad* const ghost = gst_ghost_pad_new("sink", queueSink.get());
      if (!ghost || !gst_element_add_pad(bin.get(), ghost)) {
-@@ -135,15 +139,16 @@ bool startAudioElement(GstElement* pipeline, GStreamer::GstElementPtr element, G
+@@ -135,15 +142,16 @@ bool startAudioElement(GstElement* pipeline, GStreamer::GstElementPtr element, G
  
  }  // namespace
  
@@ -1123,10 +1144,10 @@ index 39353cf..1838bb2 100644
  
 diff --git a/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.cc b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.cc
 new file mode 100644
-index 0000000..7a8b60f
+index 0000000..2c1cc57
 --- /dev/null
 +++ b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.cc
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,454 @@
 +#include "RtmpRestreamer.h"
 +
 +#include <algorithm>
@@ -1269,6 +1290,7 @@ index 0000000..7a8b60f
 +    _tap = std::move(tap);
 +    _url = url;
 +    _withAudio = withAudio;
++    _audioFailed = false;
 +    _retryDelay = 0ms;
 +    _retryTimer.invalidate();
 +    _keyframeTimer.invalidate();
@@ -1376,7 +1398,8 @@ index 0000000..7a8b60f
 +            if (!_liveTimer.isValid()) {
 +                _liveTimer.start();
 +            }
-+            _setState(State::Live);
++            const bool silent = _withAudio && (_audioFailed || !_streamsAudio);
++            _setState(State::Live, silent ? tr("Streaming without sound: the camera's sound is missing or can't be converted.") : QString());
 +        } else {
 +            _setState(State::Connecting);
 +        }
@@ -1394,7 +1417,7 @@ index 0000000..7a8b60f
 +    if (!_keyframeTimer.isValid()) {
 +        _keyframeTimer.start();
 +    }
-+    const bool awaitsAudio = _withAudio && !hasAudio && (_keyframeTimer.elapsed() < kAudioGraceMs);
++    const bool awaitsAudio = _withAudio && !_audioFailed && !hasAudio && (_keyframeTimer.elapsed() < kAudioGraceMs);
 +    if (awaitsAudio || (_disposing->load() > 0)) {
 +        _setState(State::Connecting);
 +        return;
@@ -1411,7 +1434,7 @@ index 0000000..7a8b60f
 +    {
 +        const std::lock_guard lock(_mutex);
 +        videoCaps = GStreamer::adoptCaps(gst_caps_ref(_videoCaps.get()));
-+        if (_withAudio && _audioCaps) {
++        if (_withAudio && !_audioFailed && _audioCaps) {
 +            audioCaps = GStreamer::adoptCaps(gst_caps_ref(_audioCaps.get()));
 +        }
 +    }
@@ -1459,6 +1482,7 @@ index 0000000..7a8b60f
 +        sinkPad.get(), static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST), _sentProbe, new std::shared_ptr<std::atomic<quint64>>(_sent),
 +        [](gpointer data) { delete static_cast<std::shared_ptr<std::atomic<quint64>>*>(data); });
 +
++    _streamsAudio = static_cast<bool>(audioSource);
 +    _pipeline = std::move(pipeline);
 +    if (gst_element_set_state(_pipeline.get(), GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
 +        _pollBus();
@@ -1497,6 +1521,11 @@ index 0000000..7a8b60f
 +            _fail(tr("The server refused the stream link."));
 +        } else if (g_strcmp0(GST_OBJECT_NAME(GST_MESSAGE_SRC(message.get())), "out") == 0) {
 +            _fail(tr("No connection to the stream server."));
++        } else if (_streamsAudio) {
++            // Nothing is known to go wrong with the video here: try without the audio, at once.
++            qCWarning(RtmpRestreamerLog) << "Going on without the audio";
++            _audioFailed = true;
++            _disposePipeline();
 +        } else {
 +            _fail(tr("The camera's stream can't be sent on."));
 +        }
@@ -1575,10 +1604,10 @@ index 0000000..7a8b60f
 +}
 diff --git a/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.h b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.h
 new file mode 100644
-index 0000000..0b43c8b
+index 0000000..649c7f8
 --- /dev/null
 +++ b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.h
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,120 @@
 +#pragma once
 +
 +#include <atomic>
@@ -1635,6 +1664,7 @@ index 0000000..0b43c8b
 +
 +    State state() const { return _state; }
 +
++    /// Also told while Live: what the stream goes without.
 +    QString errorText() const { return _errorText; }
 +
 +signals:
@@ -1658,6 +1688,10 @@ index 0000000..0b43c8b
 +    std::shared_ptr<StreamTap> _tap;
 +    QString _url;
 +    bool _withAudio = false;
++    /// The camera's audio can't be sent: the stream goes on without.
++    bool _audioFailed = false;
++    /// The current pipeline has the audio.
++    bool _streamsAudio = false;
 +    QTimer _pollTimer;
 +    QElapsedTimer _retryTimer;
 +    std::chrono::milliseconds _retryDelay{0};
@@ -1770,7 +1804,7 @@ index 0000000..a1dd543
 +}
 diff --git a/src/VideoManager/GStreamer/Pipeline/StreamTap.h b/src/VideoManager/GStreamer/Pipeline/StreamTap.h
 new file mode 100644
-index 0000000..ca014c5
+index 0000000..4f7a127
 --- /dev/null
 +++ b/src/VideoManager/GStreamer/Pipeline/StreamTap.h
 @@ -0,0 +1,66 @@
@@ -1824,8 +1858,8 @@ index 0000000..ca014c5
 +    /// Probes @p pad, which carries @p media, for as long as the pad lives. @p tap is kept alive until then.
 +    static void attach(std::shared_ptr<StreamTap> tap, GstPad* pad, Media media);
 +
-+    /// Has @p pad drop its buffers while the tap is muted. For a pad behind the audio's decoder: a decodebin that gets
-+    /// no data never finishes its state change, which holds the whole pipeline, the picture included.
++    /// Has @p pad drop its buffers while the tap is muted. For a pad behind the audio's decoder, which
++    /// needs data to finish its start.
 +    static void attachMute(std::shared_ptr<StreamTap> tap, GstPad* pad);
 +
 +private:
@@ -2830,17 +2864,21 @@ index 7e1d433..d14d5ac 100644
      VideoStreamController* const _thermalStream;
      VideoStreamController* const _cameraSource;
 diff --git a/tools/setup/gstreamer/config.py b/tools/setup/gstreamer/config.py
-index 7c83442..1893c17 100644
+index 7c83442..445a8d3 100644
 --- a/tools/setup/gstreamer/config.py
 +++ b/tools/setup/gstreamer/config.py
-@@ -80,11 +80,13 @@ PLUGIN_OPTIONS = {
+@@ -78,13 +78,17 @@ PLUGIN_OPTIONS = {
+     "typefindfunctions": "gst-plugins-base:typefind",
+     "videoconvertscale": "gst-plugins-base:videoconvertscale",
      "videotestsrc": "gst-plugins-base:videotestsrc",
++    "alaw": "gst-plugins-good:law",
      "audioparsers": "gst-plugins-good:audioparsers",
      "autodetect": "gst-plugins-good:autodetect",
 +    "flv": "gst-plugins-good:flv",
      "isomp4": "gst-plugins-good:isomp4",
      "jpeg": "gst-plugins-good:jpeg",
      "matroska": "gst-plugins-good:matroska",
++    "mulaw": "gst-plugins-good:law",
      "osxaudio": "gst-plugins-good:osxaudio",
      "pulseaudio": "gst-plugins-good:pulse",
 +    "rtmp2": "gst-plugins-bad:rtmp2",
