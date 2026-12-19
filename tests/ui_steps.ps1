@@ -10,3 +10,7 @@ Click 712 318; Shot '4-window'
 Click 712 113; Start-Sleep 15; Probe; Shot '5-sound'
 Click 623 113; Start-Sleep 2; Shot '6-off'
 Click 26 50; Start-Sleep 2; Click 65 241; Start-Sleep 12; Shot '7-settings'
+Click 61 539; Start-Sleep 5; Shot '8-video'
+[W.U]::SetCursorPos(400, 400) | Out-Null
+1..12 | ForEach-Object { [W.U]::mouse_event(0x0800, 0, 0, [uint32]([uint32]::MaxValue - 119), 0); Start-Sleep -m 150 }
+Start-Sleep 1; Shot '9-video-down'
