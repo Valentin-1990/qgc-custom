@@ -1,0 +1,86 @@
+name: Build Windows
+
+# Builds upstream QGroundControl at a pinned commit, with the patches/ of this repository applied.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-windows.yml'
+      - 'patches/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  QGC_COMMIT: 5e0e5bdc51b6358464b9ccc996629122f93fd1ef
+
+jobs:
+  build:
+    name: Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      # Upstream goes to the workspace root: its composite actions expect to live there.
+      - name: Checkout QGroundControl
+        uses: actions/checkout@v7
+        with:
+          repository: mavlink/qgroundcontrol
+          ref: ${{ env.QGC_COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout patches
+        uses: actions/checkout@v7
+        with:
+          path: _custom
+          persist-credentials: false
+
+      - name: Apply patches
+        shell: bash
+        run: |
+          shopt -s nullglob
+          patches=(_custom/patches/*.patch)
+          echo "Patches found: ${#patches[@]}"
+          for patch in "${patches[@]}"; do
+            echo "Applying $patch"
+            git apply --verbose --ignore-whitespace "$patch"
+          done
+
+      - name: Build setup
+        uses: ./.github/actions/build-setup
+        with:
+          qt-host: windows
+          qt-arch: win64_msvc2022_64
+          build-type: Release
+
+      - name: Configure
+        uses: ./.github/actions/cmake-configure
+        with:
+          preset: Windows
+          extra-args: >-
+            -DQGC_ENABLE_GST_VIDEOSTREAMING=ON
+            -DQGC_CPACK_GENERATOR=NSIS
+
+      - name: Build
+        uses: ./.github/actions/cmake-build
+
+      - name: Create installer
+        uses: ./.github/actions/cmake-build
+        with:
+          target: qgc-package
+          parallel: 'false'
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: QGroundControl-custom-windows-x64
+          path: ${{ runner.temp }}/build/QGroundControl-installer-AMD64.exe
+          if-no-files-found: error
+          retention-days: 14
