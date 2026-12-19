@@ -7,3 +7,4 @@ Write-Host "--- server has: $probe"
 # The other window: dragged, resized, listened to.
 Drag 150 500 500 400
 Shot '4-dragged'
+Click 26 50; Start-Sleep 2; Shot '5-menu'

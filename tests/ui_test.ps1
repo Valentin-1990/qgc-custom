@@ -55,6 +55,9 @@ $cams = '[{"id":"aaaaaaaa1","name":"Front","enabled":true,"mainUrl":"rtsp://user
 $text = Get-Content $ini -Raw
 if ($text -match 'firstRunPromptIdsShown=') { $text = $text -replace 'firstRunPromptIdsShown=.*', 'firstRunPromptIdsShown="1,2,3,4,5"' } else { $text = $text -replace '\[General\]', "[General]`r`nfirstRunPromptIdsShown=`"1,2,3,4,5`"" }
 $text += "`r`n[VideoCameraList]`r`ncameras=`"" + $cams.Replace('"','\"') + "`"`r`nstreamUrl=rtmp://127.0.0.1:1935/live/test`r`n"
+# The test machine has no graphics card.
+$video = "forceVideoDecoder=1`r`nforceCpuVideoPath=true"
+if ($text -match '\[Video\]') { $text = $text -replace '\[Video\]', "[Video]`r`n$video" } else { $text += "`r`n[Video]`r`n$video`r`n" }
 [IO.File]::WriteAllText($ini, $text)
 
 $p = Start-Process $exe -ArgumentList '--logging:Video.VideoManager,Video.GStreamer,Video.VideoCameraList,Video.RtmpRestreamer,Video.VideoStreamController' -PassThru -RedirectStandardError err.log -RedirectStandardOutput qgc.log
