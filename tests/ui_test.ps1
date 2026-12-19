@@ -57,14 +57,14 @@ if ($text -match 'firstRunPromptIdsShown=') { $text = $text -replace 'firstRunPr
 $text += "`r`n[VideoCameraList]`r`ncameras=`"" + $cams.Replace('"','\"') + "`"`r`nstreamUrl=rtmp://127.0.0.1:1935/live/test`r`n"
 [IO.File]::WriteAllText($ini, $text)
 
-$p = Start-Process $exe -ArgumentList '--logging:Video.VideoCameraList,Video.RtmpRestreamer' -PassThru -RedirectStandardError err.log -RedirectStandardOutput qgc.log
+$p = Start-Process $exe -ArgumentList '--logging:Video.VideoManager,Video.GStreamer,Video.VideoCameraList,Video.RtmpRestreamer,Video.VideoStreamController' -PassThru -RedirectStandardError err.log -RedirectStandardOutput qgc.log
 Start-Sleep 25
 [W.U]::ShowWindow($p.MainWindowHandle, 3) | Out-Null; [W.U]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
 Start-Sleep 3
 Shot '1-start'
 . .\steps.ps1
 Write-Host '--- server'; Get-Content server.log -Tail 40
-Write-Host '--- qgc'; Get-Content qgc.log, err.log -ErrorAction SilentlyContinue | Select-String -Pattern 'qml|Camera|Restream|warn|Video' | Select-Object -First 80
+Write-Host '--- qgc'; Get-Content qgc.log, err.log -ErrorAction SilentlyContinue | Select-Object -First 170
 Write-Host "--- ini"; (Get-Content $ini | Select-String 'geometry|streamUrl|rtspUrl|videoSource').Line
 Write-Host "alive: $(-not $p.HasExited)"
 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
