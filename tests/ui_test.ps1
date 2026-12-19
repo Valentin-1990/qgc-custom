@@ -51,7 +51,7 @@ Write-Host "exe $exe"
 $p = Start-Process $exe -PassThru; Start-Sleep 12; Stop-Process -Id $p.Id -Force; Start-Sleep 1
 $ini = (Get-ChildItem $env:APPDATA -Recurse -Filter 'QGroundControl*.ini' | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
 Write-Host "ini $ini"
-$cams = '[{"id":"aaaaaaaa1","name":"Front","enabled":true,"mainUrl":"rtsp://user:secret@127.0.0.1:8554/front","subUrl":"","tcp":true,"audio":true,"geometry":[0.35,0.2,0.3,0.35]},{"id":"bbbbbbbb2","name":"Back","enabled":true,"mainUrl":"rtsp://127.0.0.1:8554/back","subUrl":"","tcp":true,"audio":false,"geometry":[0.05,0.5,0.25,0.3]}]'
+$cams = '[{"id":"aaaaaaaa1","name":"Front","enabled":true,"mainUrl":"rtsp://user:secret@127.0.0.1:8554/front","subUrl":"","tcp":true,"audio":true,"geometry":[0.35,0.2,0.3,0.35]},{"id":"bbbbbbbb2","name":"Back","enabled":true,"mainUrl":"rtsp://127.0.0.1:8554/back","subUrl":"","tcp":true,"audio":true,"geometry":[0.05,0.5,0.25,0.3]}]'
 $text = Get-Content $ini -Raw
 if ($text -match 'firstRunPromptIdsShown=') { $text = $text -replace 'firstRunPromptIdsShown=.*', 'firstRunPromptIdsShown="1,2,3,4,5"' } else { $text = $text -replace '\[General\]', "[General]`r`nfirstRunPromptIdsShown=`"1,2,3,4,5`"" }
 $text += "`r`n[VideoCameraList]`r`ncameras=`"" + $cams.Replace('"','\"') + "`"`r`nstreamUrl=rtmp://127.0.0.1:1935/live/test`r`n"
