@@ -1028,7 +1028,7 @@ index 39353cf..1838bb2 100644
  
 diff --git a/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.cc b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.cc
 new file mode 100644
-index 0000000..b096b1c
+index 0000000..7a8b60f
 --- /dev/null
 +++ b/src/VideoManager/GStreamer/Pipeline/RtmpRestreamer.cc
 @@ -0,0 +1,446 @@
@@ -1060,8 +1060,8 @@ index 0000000..b096b1c
 +/// Frames waiting for the network: about three seconds' worth.
 +constexpr guint64 kMaxQueuedFrames = 90;
 +constexpr guint64 kMaxQueuedAudioPackets = 250;
-+/// The sink takes its first buffers, the stream's headers, only once it is publishing.
-+constexpr quint64 kSentWhenLive = 8;
++/// The sink takes buffers only once it is publishing, and a server needs about a second of them to have a stream.
++constexpr quint64 kSentWhenLive = 30;
 +constexpr GstClockTimeDiff kMaxDrift = 2 * GST_SECOND;
 +constexpr GstClockTime kEndOfStreamTimeout = 1500 * GST_MSECOND;
 +

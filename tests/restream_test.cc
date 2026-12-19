@@ -80,10 +80,15 @@ void startServer()
 
 QString probe()
 {
-    QProcess ffprobe;
-    ffprobe.start(QStringLiteral("ffprobe"), {"-v", "error", "-rtsp_transport", "tcp", "-show_entries", "stream=codec_name,width", "-of", "csv=p=0", "rtsp://127.0.0.1:8554/live/test"});
-    waitFor([&] { return ffprobe.state() == QProcess::NotRunning; }, 20000);
-    const QString out = QString::fromUtf8(ffprobe.readAllStandardOutput()).simplified();
+    QString out;
+    for (int attempt = 0; (attempt < 5) && out.isEmpty(); ++attempt) {
+        QProcess ffprobe;
+        ffprobe.start(QStringLiteral("ffprobe"),
+                      {"-v", "error", "-rtsp_transport", "tcp", "-show_entries", "stream=codec_name,width", "-of", "csv=p=0", "rtsp://127.0.0.1:8554/live/test"});
+        waitFor([&] { return ffprobe.state() == QProcess::NotRunning; }, 20000);
+        out = QString::fromUtf8(ffprobe.readAllStandardOutput()).simplified();
+        waitFor([] { return false; }, 500);
+    }
     std::printf("ffprobe: %s\n", qPrintable(out));
     return out;
 }
