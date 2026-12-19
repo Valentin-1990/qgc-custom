@@ -1,0 +1,49 @@
+name: UI test
+
+# Installs the newest Windows build that passed and runs it with test cameras.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ui-test.yml'
+      - 'tests/ui_*'
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Build Windows]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  ui:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        shell: pwsh
+        run: |
+          $id = gh run list -w "Build Windows" -s success -L 1 --json databaseId --jq '.[0].databaseId'
+          Write-Host "build $id"
+          gh run download $id -n QGroundControl-custom-windows-x64
+          Start-Process .\QGroundControl-installer-AMD64.exe /S -Wait
+          gh release download -R bluenviron/mediamtx --pattern '*windows_amd64.zip'
+          Expand-Archive mediamtx*.zip .
+          choco install ffmpeg -y --no-progress | Select-Object -Last 3
+      - name: Run
+        shell: pwsh
+        run: |
+          Copy-Item tests\ui_steps.ps1 steps.ps1
+          .\tests\ui_test.ps1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ui-shots
+          path: |
+            shots
+            *.log
