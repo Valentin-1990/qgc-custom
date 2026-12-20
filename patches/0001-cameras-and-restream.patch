@@ -30,7 +30,7 @@ index 6dd6e82..3fb86cb 100644
          "rtpmanager",
          "rtsp",
 diff --git a/src/AppSettings/pages/Video.SettingsUI.json b/src/AppSettings/pages/Video.SettingsUI.json
-index dfab352..184dc0a 100644
+index dfab352..31a8049 100644
 --- a/src/AppSettings/pages/Video.SettingsUI.json
 +++ b/src/AppSettings/pages/Video.SettingsUI.json
 @@ -15,6 +15,11 @@
@@ -45,17 +45,8 @@ index dfab352..184dc0a 100644
          {
              "heading": "Video Source",
              "keywords": ["video source", "camera", "stream", "usb camera", "resolution", "frame rate", "camera format", "white balance", "zoom", "exposure", "focus", "tile"],
-@@ -79,7 +84,7 @@
-         {
-             "heading": "Connection",
-             "keywords": ["rtsp", "tcp", "udp", "mpegts", "video url", "stream url"],
--            "showWhen": "!sourceDisabled && !autoStreamConfig && isStreamSource",
-+            "showWhen": "!sourceDisabled && !autoStreamConfig && isStreamSource && !QGroundControl.videoManager.cameraList.mainCamera",
-             "controls": [
-                 {
-                     "setting": "videoSettings.rtspUrl",
 diff --git a/src/FlyView/FlyView.qml b/src/FlyView/FlyView.qml
-index a51f4af..fe65546 100644
+index a51f4af..29b56c8 100644
 --- a/src/FlyView/FlyView.qml
 +++ b/src/FlyView/FlyView.qml
 @@ -5,6 +5,7 @@ import QGroundControl
@@ -66,7 +57,65 @@ index a51f4af..fe65546 100644
  import QGroundControl.Viewer3D
  
  Item {
-@@ -123,6 +124,12 @@ Item {
+@@ -43,6 +44,31 @@ Item {
+     property real   _fullItemZorder:    0
+     property real   _pipItemZorder:     QGroundControl.zOrderWidgets
+ 
++    readonly property var _expandedCamera:  QGroundControl.videoManager.cameraList.expandedCamera
++    property bool   _cameraHasView:     false
++    property bool   _mapWasFull:        true
++
++    // An expanded camera takes the whole view; after it the map and the video are back as they were.
++    function _updateCameraView() {
++        const settingsKey = _pipView.item1IsFullSettingsKey
++        if (_expandedCamera) {
++            if (!_cameraHasView) {
++                _mapWasFull = QGroundControl.loadBoolGlobalSetting(settingsKey, true)
++                _cameraHasView = true
++            }
++            QGroundControl.saveBoolGlobalSetting(settingsKey, false)
++        } else if (_cameraHasView) {
++            _cameraHasView = false
++            QGroundControl.saveBoolGlobalSetting(settingsKey, _mapWasFull)
++        } else {
++            return
++        }
++        _pipView.reset()
++    }
++
++    on_ExpandedCameraChanged:   _updateCameraView()
++    Component.onCompleted:      _updateCameraView()
++
+     function dropMainStatusIndicatorTool(showMessages = false) {
+         toolbar.dropMainStatusIndicatorTool(showMessages);
+     }
+@@ -81,6 +107,12 @@ Item {
+             pipView:    _pipView
+             topInset:   toolbar.height
+             rightInset: mapHolder.width - (widgetLayer.x + _layerOccluders.topRight.x)
++            visible:    !_expandedCamera
++        }
++
++        CameraFullView {
++            id:         cameraFullView
++            pipView:    _pipView
+         }
+ 
+         PipView {
+@@ -91,9 +123,9 @@ Item {
+             anchors.margins:        _toolsMargin
+             item1IsFullSettingsKey: "MainFlyWindowIsMap"
+             item1:                  _mapControl
+-            item2:                  QGroundControl.videoManager.hasVideo ? videoControl : null
+-            show:                   QGroundControl.videoManager.hasVideo && !QGroundControl.videoManager.fullScreen &&
+-                                        (videoControl.pipState.state === videoControl.pipState.pipState ||
++            item2:                  _expandedCamera ? cameraFullView : (QGroundControl.videoManager.hasVideo ? videoControl : null)
++            show:                   item2 && !QGroundControl.videoManager.fullScreen &&
++                                        (item2.pipState.state === item2.pipState.pipState ||
+                                          (_mapControl && _mapControl.pipState.state === _mapControl.pipState.pipState))
+             z:                      QGroundControl.zOrderWidgets
+         }
+@@ -123,6 +155,13 @@ Item {
              visible:            !QGroundControl.videoManager.fullScreen
          }
  
@@ -74,11 +123,28 @@ index a51f4af..fe65546 100644
 +            anchors.fill:       parent
 +            anchors.topMargin:  toolbar.height
 +            z:                  QGroundControl.zOrderWidgets + 1
++            expandedHost:       cameraFullView
 +        }
 +
          // Development tool for visualizing the occluders, show if needed
          FlyViewOccluderViewer {
              id:                     occluderViewer
+diff --git a/src/QmlControls/PipView.qml b/src/QmlControls/PipView.qml
+index 110d10f..2733f99 100644
+--- a/src/QmlControls/PipView.qml
++++ b/src/QmlControls/PipView.qml
+@@ -45,6 +45,11 @@ Item {
+         window.show()
+     }
+ 
++    /// Places the items anew as the settings say, after a change of those.
++    function reset() {
++        _initForItems()
++    }
++
+     function _initForItems() {
+         if (!item1) {
+             // Engine swap in flight: wait for the new item1
 diff --git a/src/VideoManager/CMakeLists.txt b/src/VideoManager/CMakeLists.txt
 index cb6024e..24b40a5 100644
 --- a/src/VideoManager/CMakeLists.txt
@@ -102,10 +168,10 @@ index cb6024e..24b40a5 100644
          ${CMAKE_CURRENT_SOURCE_DIR}/Telemetry
 diff --git a/src/VideoManager/Cameras/VideoCameraList.cc b/src/VideoManager/Cameras/VideoCameraList.cc
 new file mode 100644
-index 0000000..f6e5d4d
+index 0000000..c5c27bd
 --- /dev/null
 +++ b/src/VideoManager/Cameras/VideoCameraList.cc
-@@ -0,0 +1,603 @@
+@@ -0,0 +1,579 @@
 +#include "VideoCameraList.h"
 +
 +#include <algorithm>
@@ -137,6 +203,7 @@ index 0000000..f6e5d4d
 +
 +constexpr const char* kSettingsGroup = "VideoCameraList";
 +constexpr const char* kCamerasKey = "cameras";
++constexpr const char* kExpandedCameraKey = "expandedCamera";
 +constexpr const char* kStreamUrlKey = "streamUrl";
 +constexpr const char* kStreamCameraKey = "streamCamera";
 +constexpr const char* kStreamAudioKey = "streamAudio";
@@ -191,7 +258,7 @@ index 0000000..f6e5d4d
 +    if (enabled != _enabled) {
 +        _enabled = enabled;
 +        emit enabledChanged();
-+        _list->_onCameraEdited(this, _mainPlayUrl());
++        _list->_onCameraEdited(this);
 +    }
 +}
 +
@@ -199,10 +266,9 @@ index 0000000..f6e5d4d
 +{
 +    const QString trimmed = url.trimmed();
 +    if (trimmed != _mainUrl) {
-+        const QString former = _mainPlayUrl();
 +        _mainUrl = trimmed;
 +        emit mainUrlChanged();
-+        _list->_onCameraEdited(this, former);
++        _list->_onCameraEdited(this);
 +    }
 +}
 +
@@ -212,17 +278,16 @@ index 0000000..f6e5d4d
 +    if (trimmed != _subUrl) {
 +        _subUrl = trimmed;
 +        emit subUrlChanged();
-+        _list->_onCameraEdited(this, _mainPlayUrl());
++        _list->_onCameraEdited(this);
 +    }
 +}
 +
 +void VideoCamera::setTcp(bool tcp)
 +{
 +    if (tcp != _tcp) {
-+        const QString former = _mainPlayUrl();
 +        _tcp = tcp;
 +        emit tcpChanged();
-+        _list->_onCameraEdited(this, former);
++        _list->_onCameraEdited(this);
 +    }
 +}
 +
@@ -231,7 +296,7 @@ index 0000000..f6e5d4d
 +    if (audio != _audio) {
 +        _audio = audio;
 +        emit audioChanged();
-+        _list->_onCameraEdited(this, _mainPlayUrl());
++        _list->_onCameraEdited(this);
 +    }
 +}
 +
@@ -260,10 +325,7 @@ index 0000000..f6e5d4d
 +    (void) connect(_restreamer, &RtmpRestreamer::stateChanged, this, &VideoCameraList::streamStateChanged);
 +#endif
 +    _load();
-+    for (Fact* const fact : {_videoSettings->videoSource(), _videoSettings->rtspUrl()}) {
-+        (void) connect(fact, &Fact::rawValueChanged, this, &VideoCameraList::_updateMainCamera);
-+    }
-+    _updateMainCamera();
++    _takeBackVideoSource();
 +}
 +
 +VideoCameraList::~VideoCameraList() = default;
@@ -312,8 +374,8 @@ index 0000000..f6e5d4d
 +    if (camera == _streamCamera) {
 +        stopStream();
 +    }
-+    if (camera == _mainCamera) {
-+        setMainCamera(nullptr);
++    if (camera == _expandedCamera) {
++        setExpandedCamera(nullptr);
 +    }
 +    (void) _cameras->removeOne(camera);
 +    if (camera == _streamCamera) {
@@ -327,62 +389,49 @@ index 0000000..f6e5d4d
 +    camera->deleteLater();
 +}
 +
-+void VideoCameraList::setMainCamera(VideoCamera* camera)
++void VideoCameraList::setExpandedCamera(VideoCamera* camera)
 +{
-+    if (camera == _mainCamera) {
++    if ((camera == _expandedCamera) || (camera && !camera->usable())) {
 +        return;
 +    }
-+    if (!camera) {
-+        _videoSettings->videoSource()->setRawValue(QString::fromLatin1(VideoSettings::videoDisabled));
-+    } else if (camera->usable()) {
-+        _videoSettings->rtspUrl()->setRawValue(camera->_mainPlayUrl());
-+        _videoSettings->videoSource()->setRawValue(QString::fromLatin1(VideoSettings::videoSourceRTSP));
-+    }
-+    _updateMainCamera();
-+}
-+
-+void VideoCameraList::_updateMainCamera()
-+{
-+    VideoCamera* main = nullptr;
-+    if (!_autoStream && (_videoSettings->videoSource()->rawValue().toString() == QLatin1StringView(VideoSettings::videoSourceRTSP))) {
-+        const QString url = _videoSettings->rtspUrl()->rawValue().toString();
-+        for (VideoCamera* const camera : _list()) {
-+            if (camera->usable() && (camera->_mainPlayUrl() == url)) {
-+                main = camera;
-+                break;
-+            }
++    VideoCamera* const former = _expandedCamera;
++    _expandedCamera = camera;
++    for (VideoCamera* const changed : {former, camera}) {
++        if (changed) {
++            changed->_expanded = (changed == camera);
++            emit changed->expandedChanged();
 +        }
 +    }
-+    if (main == _mainCamera) {
-+        return;
-+    }
-+    _mainCamera = main;
-+    for (VideoCamera* const camera : _list()) {
-+        const bool mainPicture = (camera == main);
-+        if (mainPicture != camera->_mainPicture) {
-+            camera->_mainPicture = mainPicture;
-+            emit camera->mainPictureChanged();
-+        }
-+    }
-+    emit mainCameraChanged();
++    emit expandedCameraChanged();
++    _save();
 +    scheduleApply();
 +}
 +
-+void VideoCameraList::_onCameraEdited(VideoCamera* camera, const QString& formerMainPlayUrl)
++void VideoCameraList::_takeBackVideoSource()
++{
++    if (_videoSettings->videoSource()->rawValue().toString() != QLatin1StringView(VideoSettings::videoSourceRTSP)) {
++        return;
++    }
++    const QString url = _videoSettings->rtspUrl()->rawValue().toString();
++    for (VideoCamera* const camera : _list()) {
++        if (camera->usable() && (camera->_playUrl(camera->mainUrl()) == url)) {
++            _videoSettings->videoSource()->setRawValue(QString::fromLatin1(VideoSettings::videoDisabled));
++            _videoSettings->rtspUrl()->setRawValue(QString());
++            setExpandedCamera(camera);
++            return;
++        }
++    }
++}
++
++void VideoCameraList::_onCameraEdited(VideoCamera* camera)
 +{
 +    if (_loading) {
 +        return;
 +    }
 +    _save();
-+    if (camera == _mainCamera) {
-+        if (!camera->usable()) {
-+            setMainCamera(nullptr);
-+        } else if (camera->_mainPlayUrl() != formerMainPlayUrl) {
-+            // The settings follow, and the camera stays the main picture.
-+            _videoSettings->rtspUrl()->setRawValue(camera->_mainPlayUrl());
-+        }
++    if ((camera == _expandedCamera) && !camera->usable()) {
++        setExpandedCamera(nullptr);
 +    }
-+    _updateMainCamera();
 +    if (camera->_listening && (!camera->usable() || !camera->audio())) {
 +        _setListening(nullptr);
 +    }
@@ -416,23 +465,15 @@ index 0000000..f6e5d4d
 +
 +std::optional<VideoReceiver::Config> VideoCameraList::_configFor(const VideoCamera& camera) const
 +{
-+    if (!camera.usable() || camera.mainPicture()) {
++    if (!camera.usable()) {
 +        return std::nullopt;
 +    }
 +    const bool streamed = _streamRequested && (&camera == _streamCamera);
-+    const bool light = !streamed && !camera.subUrl().isEmpty() && camera.subUrlValid();
++    const bool light = !streamed && !camera.expanded() && !camera.subUrl().isEmpty() && camera.subUrlValid();
 +    VideoReceiver::Config config = VideoStreamResolver::configFor(VideoStreamResolver::snapshot(_videoSettings), camera._playUrl(light ? camera.subUrl() : camera.mainUrl()));
 +    config.audio = camera.audio();
 +    config.tap = camera._tap;
 +    return config;
-+}
-+
-+void VideoCameraList::configurePrimary(VideoReceiver::Config& config) const
-+{
-+    if (_mainCamera && (config.uri == _mainCamera->_mainPlayUrl())) {
-+        config.audio = _mainCamera->audio();
-+        config.tap = _mainCamera->_tap;
-+    }
 +}
 +
 +bool VideoCameraList::streamUrlValid() const
@@ -569,15 +610,11 @@ index 0000000..f6e5d4d
 +    return url.left(colon + 1) + QStringLiteral("••••") + url.sliced(at);
 +}
 +
-+void VideoCameraList::update(bool videoWanted, bool autoStream)
++void VideoCameraList::update(bool videoWanted)
 +{
 +    _videoWanted = videoWanted;
 +    for (VideoCamera* const camera : _list()) {
 +        camera->stream()->setEnabled(videoWanted);
-+    }
-+    if (autoStream != _autoStream) {
-+        _autoStream = autoStream;
-+        _updateMainCamera();
 +    }
 +}
 +
@@ -655,6 +692,7 @@ index 0000000..f6e5d4d
 +    settings.beginGroup(QLatin1StringView(kSettingsGroup));
 +    _streamUrl = settings.value(QLatin1StringView(kStreamUrlKey)).toString();
 +    _streamAudio = settings.value(QLatin1StringView(kStreamAudioKey), false).toBool();
++    const QString expandedCamera = settings.value(QLatin1StringView(kExpandedCameraKey)).toString();
 +    const QString streamCamera = settings.value(QLatin1StringView(kStreamCameraKey)).toString();
 +
 +    const QJsonArray cameras = QJsonDocument::fromJson(settings.value(QLatin1StringView(kCamerasKey)).toString().toUtf8()).array();
@@ -678,6 +716,9 @@ index 0000000..f6e5d4d
 +        _cameras->append(camera);
 +        if (id == streamCamera) {
 +            _streamCamera = camera;
++        }
++        if (id == expandedCamera) {
++            setExpandedCamera(camera);
 +        }
 +    }
 +    _ensureStreamCamera();
@@ -705,16 +746,17 @@ index 0000000..f6e5d4d
 +    QSettings settings;
 +    settings.beginGroup(QLatin1StringView(kSettingsGroup));
 +    settings.setValue(QLatin1StringView(kCamerasKey), QString::fromUtf8(QJsonDocument(cameras).toJson(QJsonDocument::Compact)));
++    settings.setValue(QLatin1StringView(kExpandedCameraKey), _expandedCamera ? _expandedCamera->id() : QString());
 +    settings.setValue(QLatin1StringView(kStreamUrlKey), _streamUrl);
 +    settings.setValue(QLatin1StringView(kStreamCameraKey), _streamCamera ? _streamCamera->id() : QString());
 +    settings.setValue(QLatin1StringView(kStreamAudioKey), _streamAudio);
 +}
 diff --git a/src/VideoManager/Cameras/VideoCameraList.h b/src/VideoManager/Cameras/VideoCameraList.h
 new file mode 100644
-index 0000000..9d3dd65
+index 0000000..eafe02c
 --- /dev/null
 +++ b/src/VideoManager/Cameras/VideoCameraList.h
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,249 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -746,7 +788,6 @@ index 0000000..9d3dd65
 +    Q_MOC_INCLUDE("VideoStreamController.h")
 +
 +    // clang-format off
-+    /// The camera's own stream, for its window. The main picture's camera is played by VideoManager::primaryStream.
 +    Q_PROPERTY(VideoStreamController* stream READ stream CONSTANT FINAL)
 +
 +    Q_PROPERTY(QString name      READ name      WRITE setName      NOTIFY nameChanged      FINAL)
@@ -761,7 +802,8 @@ index 0000000..9d3dd65
 +    Q_PROPERTY(QRectF  geometry  READ geometry  WRITE setGeometry  NOTIFY geometryChanged  FINAL)
 +    Q_PROPERTY(bool    mainUrlValid READ mainUrlValid              NOTIFY mainUrlChanged   FINAL)
 +    Q_PROPERTY(bool    subUrlValid  READ subUrlValid               NOTIFY subUrlChanged    FINAL)
-+    Q_PROPERTY(bool    mainPicture  READ mainPicture               NOTIFY mainPictureChanged FINAL)
++    /// Fills the Fly View, in place of its window: see VideoCameraList::expandedCamera.
++    Q_PROPERTY(bool    expanded     READ expanded                  NOTIFY expandedChanged    FINAL)
 +    Q_PROPERTY(bool    listening    READ listening                 NOTIFY listeningChanged   FINAL)
 +    // clang-format on
 +
@@ -795,7 +837,7 @@ index 0000000..9d3dd65
 +
 +    bool subUrlValid() const { return _subUrl.isEmpty() || isValidUrl(_subUrl); }
 +
-+    bool mainPicture() const { return _mainPicture; }
++    bool expanded() const { return _expanded; }
 +
 +    bool listening() const { return _listening; }
 +
@@ -818,13 +860,12 @@ index 0000000..9d3dd65
 +    void tcpChanged();
 +    void audioChanged();
 +    void geometryChanged();
-+    void mainPictureChanged();
++    void expandedChanged();
 +    void listeningChanged();
 +
 +private:
-+    /// The main address as the receiver takes it: with the scheme for the transport.
++    /// @p url as the receiver takes it: with the scheme for the transport.
 +    QString _playUrl(const QString& url) const;
-+    QString _mainPlayUrl() const { return _playUrl(_mainUrl); }
 +
 +    const QString _id;
 +    VideoCameraList* const _list;
@@ -837,14 +878,13 @@ index 0000000..9d3dd65
 +    bool _tcp = true;
 +    bool _audio = true;
 +    QRectF _geometry;
-+    bool _mainPicture = false;
++    bool _expanded = false;
 +    bool _listening = false;
 +};
 +
-+/// The network cameras the user listed. Each plays in a window over the Fly View; one of them may be the main picture
-+/// instead, which the video source settings then name, so that VideoManager's primary stream plays it. One camera at a
-+/// time is heard, and one can be streamed on to an RTMP server, by RtmpRestreamer, while it plays: its window then
-+/// shows the main stream too, so the camera sends that one once.
++/// The network cameras the user listed. Each plays in a window over the Fly View, or fills it: expandedCamera. One
++/// camera at a time is heard, and one can be streamed on to an RTMP server, by RtmpRestreamer, while it plays: it then
++/// plays its main stream whatever its size, so the camera sends that one once.
 +///
 +/// Stored in QSettings as the user edits.
 +class VideoCameraList : public QObject
@@ -857,8 +897,8 @@ index 0000000..9d3dd65
 +    // clang-format off
 +    Q_PROPERTY(QmlObjectListModel* cameras READ cameras CONSTANT FINAL)
 +
-+    /// The listed camera that is the main picture; null for none.
-+    Q_PROPERTY(VideoCamera* mainCamera         READ mainCamera                                NOTIFY mainCameraChanged    FINAL)
++    /// The camera that fills the Fly View, where the map then shrinks to its corner; null for none.
++    Q_PROPERTY(VideoCamera* expandedCamera     READ expandedCamera     WRITE setExpandedCamera NOTIFY expandedCameraChanged FINAL)
 +    Q_PROPERTY(QString      streamUrl          READ streamUrl          WRITE setStreamUrl     NOTIFY streamUrlChanged     FINAL)
 +    Q_PROPERTY(bool         streamUrlValid     READ streamUrlValid                            NOTIFY streamUrlChanged     FINAL)
 +    Q_PROPERTY(VideoCamera* streamCamera       READ streamCamera       WRITE setStreamCamera  NOTIFY streamCameraChanged  FINAL)
@@ -887,9 +927,6 @@ index 0000000..9d3dd65
 +
 +    Q_INVOKABLE void addCamera();
 +    Q_INVOKABLE void removeCamera(VideoCamera* camera);
-+    /// Makes @p camera the main picture, which the video source settings then name; null ends that, and the camera is
-+    /// back in its window.
-+    Q_INVOKABLE void setMainCamera(VideoCamera* camera);
 +    /// Hears @p camera, and it alone, or stops hearing it.
 +    Q_INVOKABLE void toggleListening(VideoCamera* camera);
 +    Q_INVOKABLE void startStream();
@@ -899,7 +936,7 @@ index 0000000..9d3dd65
 +
 +    QmlObjectListModel* cameras() const { return _cameras; }
 +
-+    VideoCamera* mainCamera() const { return _mainCamera; }
++    VideoCamera* expandedCamera() const { return _expandedCamera; }
 +
 +    QString streamUrl() const { return _streamUrl; }
 +
@@ -914,16 +951,15 @@ index 0000000..9d3dd65
 +    StreamState streamState() const;
 +    QString streamError() const;
 +
++    void setExpandedCamera(VideoCamera* camera);
 +    void setStreamUrl(const QString& url);
 +    void setStreamCamera(VideoCamera* camera);
 +    void setStreamAudio(bool streamAudio);
 +
 +    // What VideoManager tells its sources, it tells these cameras.
 +
-+    /// @p videoWanted: the video isn't stopped. @p autoStream: a vehicle's camera has the main picture.
-+    void update(bool videoWanted, bool autoStream);
-+    /// Gives the config of the primary stream, which plays the settings' video source, the main camera's sound.
-+    void configurePrimary(VideoReceiver::Config& config) const;
++    /// @p videoWanted: the video isn't stopped.
++    void update(bool videoWanted);
 +    void scheduleApply();
 +    void createReceivers(const std::function<VideoReceiver*(QObject*)>& factory);
 +    void releaseReceivers();
@@ -934,7 +970,7 @@ index 0000000..9d3dd65
 +    void shutDown();
 +
 +signals:
-+    void mainCameraChanged();
++    void expandedCameraChanged();
 +    void streamUrlChanged();
 +    void streamCameraChanged();
 +    void streamAudioChanged();
@@ -945,11 +981,12 @@ index 0000000..9d3dd65
 +
 +    QList<VideoCamera*> _list() const;
 +    VideoCamera* _addCamera(const QString& id);
-+    /// What a camera's own stream plays; nullopt while the camera is the main picture or is off.
++    /// What a camera's own stream plays; nullopt while the camera is off.
 +    std::optional<VideoReceiver::Config> _configFor(const VideoCamera& camera) const;
 +    /// The camera's address, or one of its other settings, changed.
-+    void _onCameraEdited(VideoCamera* camera, const QString& formerMainPlayUrl);
-+    void _updateMainCamera();
++    void _onCameraEdited(VideoCamera* camera);
++    /// Versions before this one had the video source settings name the camera on the whole view: takes it back.
++    void _takeBackVideoSource();
 +    void _setListening(VideoCamera* camera);
 +    void _ensureStreamCamera();
 +    void _restartStream();
@@ -960,13 +997,12 @@ index 0000000..9d3dd65
 +    QmlObjectListModel* const _cameras;
 +    RtmpRestreamer* _restreamer = nullptr;
 +    std::function<VideoReceiver*(QObject*)> _receiverFactory;
-+    QPointer<VideoCamera> _mainCamera;
++    QPointer<VideoCamera> _expandedCamera;
 +    QPointer<VideoCamera> _streamCamera;
 +    QString _streamUrl;
 +    bool _streamAudio = false;
 +    bool _streamRequested = false;
 +    bool _videoWanted = true;
-+    bool _autoStream = false;
 +    bool _displaySuspended = false;
 +    bool _loading = false;
 +};
@@ -1884,13 +1920,14 @@ index 0000000..4f7a127
 +    std::atomic<bool> _muted = true;
 +};
 diff --git a/src/VideoManager/Qml/CMakeLists.txt b/src/VideoManager/Qml/CMakeLists.txt
-index 6142477..bc91bf1 100644
+index 6142477..e41e7f3 100644
 --- a/src/VideoManager/Qml/CMakeLists.txt
 +++ b/src/VideoManager/Qml/CMakeLists.txt
-@@ -11,7 +11,13 @@ qt_add_qml_module(
+@@ -11,7 +11,14 @@ qt_add_qml_module(
      VERSION 1.0
      RESOURCE_PREFIX /qml
      QML_FILES
++        CameraFullView.qml
 +        CameraIconButton.qml
 +        CameraListSettings.qml
          CameraPinchZoom.qml
@@ -1901,6 +1938,68 @@ index 6142477..bc91bf1 100644
          NoVideoPlaceholder.qml
          OnScreenCameraTrackingController.qml
          TelemetryOverlayText.qml
+diff --git a/src/VideoManager/Qml/CameraFullView.qml b/src/VideoManager/Qml/CameraFullView.qml
+new file mode 100644
+index 0000000..293c9ed
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraFullView.qml
+@@ -0,0 +1,56 @@
++import QtQuick
++
++import QGroundControl
++import QGroundControl.Controls
++
++// Holds the expanded camera's picture over the whole Fly View, with the map in the PiP. The camera knows only the whole
++// view and its window: the map taking the view back, as a click on the PiP does, puts the camera in its window.
++Rectangle {
++    id: root
++
++    property Item pipView
++    property VideoCameraList cameraList: QGroundControl.videoManager.cameraList
++    property Item pipState: cameraPipState
++
++    color:      "black"
++    visible:    !!root.cameraList.expandedCamera
++
++    function _collapseInPip() {
++        if (cameraPipState.state === cameraPipState.pipState) {
++            root.cameraList.expandedCamera = null
++        }
++    }
++
++    PipState {
++        id:         cameraPipState
++        pipView:    root.pipView
++        isDark:     true
++
++        // Later: the state may be on its way to another, or the PiP in the middle of its swap.
++        onStateChanged: Qt.callLater(root._collapseInPip)
++    }
++
++    // A double-click that expanded the camera must not collapse it as well.
++    Timer {
++        id:         settleTimer
++        interval:   700
++    }
++
++    Connections {
++        target: root.cameraList
++
++        function onExpandedCameraChanged() {
++            settleTimer.restart()
++        }
++    }
++
++    MouseArea {
++        anchors.fill: parent
++        z:            1
++        onDoubleClicked: {
++            if (!settleTimer.running) {
++                root.cameraList.expandedCamera = null
++            }
++        }
++    }
++}
 diff --git a/src/VideoManager/Qml/CameraIconButton.qml b/src/VideoManager/Qml/CameraIconButton.qml
 new file mode 100644
 index 0000000..8cfb468
@@ -1944,10 +2043,10 @@ index 0000000..8cfb468
 +}
 diff --git a/src/VideoManager/Qml/CameraListSettings.qml b/src/VideoManager/Qml/CameraListSettings.qml
 new file mode 100644
-index 0000000..6fcc121
+index 0000000..31f69fe
 --- /dev/null
 +++ b/src/VideoManager/Qml/CameraListSettings.qml
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,128 @@
 +pragma ComponentBehavior: Bound
 +
 +import QtQuick
@@ -2044,12 +2143,6 @@ index 0000000..6fcc121
 +                Layout.fillWidth:   true
 +                spacing:            ScreenTools.defaultFontPixelWidth
 +
-+                QGCButton {
-+                    enabled:    !!cameraBox.camera && cameraBox.camera.enabled && cameraBox.camera.mainUrlValid
-+                    text:       cameraBox.camera && cameraBox.camera.mainPicture ? qsTr("Move to a window") : qsTr("Make main picture")
-+                    onClicked:  root.cameraList.setMainCamera(cameraBox.camera.mainPicture ? null : cameraBox.camera)
-+                }
-+
 +                Item { Layout.fillWidth: true }
 +
 +                QGCDelayButton {
@@ -2084,18 +2177,17 @@ index 0000000..6fcc121
 +}
 diff --git a/src/VideoManager/Qml/CameraStreamPanel.qml b/src/VideoManager/Qml/CameraStreamPanel.qml
 new file mode 100644
-index 0000000..55f55d7
+index 0000000..32dd1f0
 --- /dev/null
 +++ b/src/VideoManager/Qml/CameraStreamPanel.qml
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,185 @@
 +import QtQuick
 +import QtQuick.Layouts
 +
 +import QGroundControl
 +import QGroundControl.Controls
 +
-+// Sends a camera on to the server of the Video settings' stream link: which one, on and off, and how it goes. Also the
-+// main picture's camera controls. Dragged by its free area; collapses to its status.
++// Sends a camera on to the server of the Video settings' stream link: which one, on and off, and how it goes. Dragged by its free area; collapses to its status.
 +Rectangle {
 +    id: root
 +
@@ -2106,7 +2198,6 @@ index 0000000..55f55d7
 +    property bool _expanded: QGroundControl.loadBoolGlobalSetting(root._settingsKey + "Expanded", true)
 +    property real _placeX: parseFloat(QGroundControl.loadGlobalSetting(root._settingsKey + "X", "0.3"))
 +    property real _placeY: parseFloat(QGroundControl.loadGlobalSetting(root._settingsKey + "Y", "0.02"))
-+    readonly property VideoCamera _mainCamera: root.cameraList.mainCamera
 +
 +    readonly property var _choices: {
 +        const choices = []
@@ -2273,31 +2364,6 @@ index 0000000..55f55d7
 +            color:                  root._stateColor
 +            wrapMode:               Text.Wrap
 +        }
-+
-+        RowLayout {
-+            spacing: root._margin
-+            visible: root._expanded && !!root._mainCamera
-+
-+            QGCLabel {
-+                Layout.fillWidth:   true
-+                text:               root._mainCamera ? qsTr("Main picture: %1").arg(root._mainCamera.name) : ""
-+                textFormat:         Text.PlainText
-+                elide:              Text.ElideRight
-+            }
-+
-+            QGCButton {
-+                small:      true
-+                visible:    !!root._mainCamera && root._mainCamera.audio
-+                text:       root._mainCamera && root._mainCamera.listening ? qsTr("Mute") : qsTr("Listen")
-+                onClicked:  root.cameraList.toggleListening(root._mainCamera)
-+            }
-+
-+            QGCButton {
-+                small:      true
-+                text:       qsTr("To window")
-+                onClicked:  root.cameraList.setMainCamera(null)
-+            }
-+        }
 +    }
 +}
 diff --git a/src/VideoManager/Qml/CameraUrlField.qml b/src/VideoManager/Qml/CameraUrlField.qml
@@ -2374,22 +2440,24 @@ index 0000000..a2a9c51
 +}
 diff --git a/src/VideoManager/Qml/CameraWindow.qml b/src/VideoManager/Qml/CameraWindow.qml
 new file mode 100644
-index 0000000..c3339ee
+index 0000000..83b0742
 --- /dev/null
 +++ b/src/VideoManager/Qml/CameraWindow.qml
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,185 @@
 +import QtQuick
 +
 +import QGroundControl
 +import QGroundControl.Controls
 +
 +// A network camera's picture in a window that is dragged by its picture and resized by its corner, within its parent.
-+// The camera keeps the window's place.
++// The camera keeps the window's place. While the camera is expanded the window is hidden, and lends its picture, which
++// plays on, to expandedHost.
 +Rectangle {
 +    id: root
 +
 +    required property VideoCamera camera
 +    required property VideoCameraList cameraList
++    required property Item expandedHost
 +
 +    signal raised()
 +
@@ -2413,12 +2481,7 @@ index 0000000..c3339ee
 +        }
 +    }
 +
-+    function _makeMainPicture() {
-+        // The Fly View's setting for which of the map and the video is the large one: the user wants to see the video.
-+        QGroundControl.saveBoolGlobalSetting("MainFlyWindowIsMap", false)
-+        root.cameraList.setMainCamera(root.camera)
-+    }
-+
++    visible:        !root.camera.expanded
 +    x:              parent ? parent.width * root._place.x : 0
 +    y:              parent ? parent.height * root._place.y : 0
 +    width:          parent ? parent.width * root._place.width : 0
@@ -2430,19 +2493,30 @@ index 0000000..c3339ee
 +
 +    QGCPalette { id: qgcPal }
 +
-+    VideoStreamOutput {
++    Item {
++        id:                 windowHost
 +        anchors.fill:       parent
 +        anchors.margins:    root.border.width
-+        stream:             root._stream
-+        visible:            root._stream.decoding || root._stream.reconnecting
 +    }
 +
-+    // Frozen video must not pass for live.
-+    VideoStatusLabel {
-+        anchors.centerIn:   parent
-+        maximumWidth:       root.width - (2 * root._margin)
-+        text:               root._stream.reconnecting ? qsTr("VIDEO LOST - RECONNECTING") : qsTr("WAITING FOR VIDEO")
-+        visible:            !root._stream.decoding
++    Item {
++        id:             picture
++        parent:         root.camera.expanded ? root.expandedHost : windowHost
++        anchors.fill:   parent
++
++        VideoStreamOutput {
++            anchors.fill:   parent
++            stream:         root._stream
++            visible:        root._stream.decoding || root._stream.reconnecting
++        }
++
++        // Frozen video must not pass for live.
++        VideoStatusLabel {
++            anchors.centerIn:   parent
++            maximumWidth:       picture.width - (2 * root._margin)
++            text:               root._stream.reconnecting ? qsTr("VIDEO LOST - RECONNECTING") : qsTr("WAITING FOR VIDEO")
++            visible:            !root._stream.decoding
++        }
 +    }
 +
 +    MouseArea {
@@ -2466,7 +2540,7 @@ index 0000000..c3339ee
 +        }
 +        onReleased:         root._endEdit()
 +        onCanceled:         root._endEdit()
-+        onDoubleClicked:    root._makeMainPicture()
++        onDoubleClicked:    root.cameraList.expandedCamera = root.camera
 +    }
 +
 +    Rectangle {
@@ -2500,11 +2574,10 @@ index 0000000..c3339ee
 +                onClicked:  root.cameraList.toggleListening(root.camera)
 +            }
 +
-+            // Makes the camera the main picture.
 +            CameraIconButton {
 +                size:       root._buttonSize
 +                icon:       "qrc:/InstrumentValueIcons/screen-full.svg"
-+                onClicked:  root._makeMainPicture()
++                onClicked:  root.cameraList.expandedCamera = root.camera
 +            }
 +        }
 +    }
@@ -2558,10 +2631,10 @@ index 0000000..c3339ee
 +}
 diff --git a/src/VideoManager/Qml/CameraWindows.qml b/src/VideoManager/Qml/CameraWindows.qml
 new file mode 100644
-index 0000000..a616602
+index 0000000..5d245e5
 --- /dev/null
 +++ b/src/VideoManager/Qml/CameraWindows.qml
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,95 @@
 +pragma ComponentBehavior: Bound
 +
 +import QtQuick
@@ -2569,13 +2642,17 @@ index 0000000..a616602
 +import QGroundControl
 +import QGroundControl.Controls
 +
-+// The listed network cameras over the Fly View: a window for each one that is on and isn't the main picture, and the
-+// panel that sends one of them on to a server.
++// The listed network cameras over the Fly View: a window for each one that is on, the controls of the
++// one that fills the view, and the panel that sends one of them on to a server.
 +Item {
 +    id: root
 +
 +    property VideoCameraList cameraList: QGroundControl.videoManager.cameraList
 +
++    /// Takes the picture of the expanded camera.
++    required property Item expandedHost
++
++    readonly property VideoCamera _expandedCamera: root.cameraList.expandedCamera
 +    property int _topZ: 0
 +
 +    Repeater {
@@ -2588,15 +2665,61 @@ index 0000000..a616602
 +            readonly property VideoCamera camera: windowLoader.object as VideoCamera
 +
 +            anchors.fill: parent
-+            active: !!windowLoader.camera && windowLoader.camera.enabled && windowLoader.camera.mainUrlValid && !windowLoader.camera.mainPicture
++            active: !!windowLoader.camera && windowLoader.camera.enabled && windowLoader.camera.mainUrlValid
 +
 +            // The loader gives its item its own size, the view's, within which the window moves.
 +            sourceComponent: Item {
 +                CameraWindow {
-+                    camera:     windowLoader.camera
-+                    cameraList: root.cameraList
-+                    onRaised:   windowLoader.z = ++root._topZ
++                    camera:         windowLoader.camera
++                    cameraList:     root.cameraList
++                    expandedHost:   root.expandedHost
++                    onRaised:       windowLoader.z = ++root._topZ
 +                }
++            }
++        }
++    }
++
++    // The expanded camera's name and buttons, beside the Fly View's tool strip.
++    Rectangle {
++        id: expandedBar
++
++        readonly property real _buttonSize: ScreenTools.defaultFontPixelHeight * 2.4
++
++        x:              ScreenTools.defaultFontPixelWidth * 11
++        y:              ScreenTools.defaultFontPixelHeight
++        z:              root._topZ + 1
++        width:          expandedRow.width
++        height:         expandedBar._buttonSize
++        radius:         ScreenTools.defaultBorderRadius
++        color:          Qt.rgba(0, 0, 0, 0.6)
++        visible:        !!root._expandedCamera
++
++        Row {
++            id:         expandedRow
++            leftPadding: ScreenTools.defaultFontPixelWidth
++
++            QGCLabel {
++                width:              Math.min(implicitWidth, ScreenTools.defaultFontPixelWidth * 16)
++                height:             expandedBar._buttonSize
++                verticalAlignment:  Text.AlignVCenter
++                text:               root._expandedCamera ? root._expandedCamera.name : ""
++                textFormat:         Text.PlainText
++                color:              "white"
++                elide:              Text.ElideRight
++            }
++
++            CameraIconButton {
++                size:       expandedBar._buttonSize
++                visible:    !!root._expandedCamera && root._expandedCamera.audio
++                highlight:  !!root._expandedCamera && root._expandedCamera.listening
++                icon:       highlight ? "qrc:/InstrumentValueIcons/volume-up.svg" : "qrc:/InstrumentValueIcons/volume-off.svg"
++                onClicked:  root.cameraList.toggleListening(root._expandedCamera)
++            }
++
++            CameraIconButton {
++                size:       expandedBar._buttonSize
++                icon:       "qrc:/InstrumentValueIcons/close.svg"
++                onClicked:  root.cameraList.expandedCamera = null
 +            }
 +        }
 +    }
@@ -2730,7 +2853,7 @@ index 93a10be..8940bed 100644
  /// configured stream has one: a camera says what its streams are.
  double forcedAspectRatio(const Settings& settings, const QGCVideoStreamInfo* streamInfo, Role role);
 diff --git a/src/VideoManager/VideoManager.cc b/src/VideoManager/VideoManager.cc
-index 8f71392..0a22fbe 100644
+index 8f71392..9e071f1 100644
 --- a/src/VideoManager/VideoManager.cc
 +++ b/src/VideoManager/VideoManager.cc
 @@ -23,6 +23,7 @@
@@ -2749,7 +2872,7 @@ index 8f71392..0a22fbe 100644
      , _primaryStream(new VideoStreamController(VideoStreamController::Role::Primary, _videoSettings, this))
      , _thermalStream(new VideoStreamController(VideoStreamController::Role::Thermal, _videoSettings, this))
      , _cameraSource(new VideoStreamController(VideoStreamController::Role::Camera, _videoSettings, this, _uvcCamera))
-@@ -124,10 +126,16 @@ void VideoManager::_onApplicationStateChanged(Qt::ApplicationState state)
+@@ -124,6 +126,7 @@ void VideoManager::_onApplicationStateChanged(Qt::ApplicationState state)
      for (VideoStreamController* source : std::as_const(_sources)) {
          source->setDisplaySuspended(suspended);
      }
@@ -2757,16 +2880,7 @@ index 8f71392..0a22fbe 100644
  }
  
  void VideoManager::_connectSource(VideoStreamController* source)
- {
-+    source->setConfigFilter([this](const VideoStreamController& stream, std::optional<VideoReceiver::Config>& config) {
-+        if ((stream.role() == VideoStreamController::Role::Primary) && config) {
-+            _cameraList->configurePrimary(*config);
-+        }
-+    });
-     (void) connect(source, &VideoStreamController::decodingChanged, this, [this, source] {
-         if (source == _primaryStream) {
-             emit decodingChanged();
-@@ -206,6 +214,7 @@ void VideoManager::_connectSettings()
+@@ -206,6 +209,7 @@ void VideoManager::_connectSettings()
          for (VideoStreamController* source : std::as_const(_sources)) {
              source->scheduleApply();
          }
@@ -2774,7 +2888,7 @@ index 8f71392..0a22fbe 100644
      };
      for (Fact* const fact :
           {_videoSettings->videoSource(), _videoSettings->udpUrl(), _videoSettings->tcpUrl(), _videoSettings->rtspUrl(), _videoSettings->rtspTimeout(),
-@@ -240,6 +249,7 @@ void VideoManager::_connectSettings()
+@@ -240,6 +244,7 @@ void VideoManager::_connectSettings()
              for (VideoStreamController* source : std::as_const(_sources)) {
                  source->setReceiver(nullptr);
              }
@@ -2782,7 +2896,7 @@ index 8f71392..0a22fbe 100644
          }
          if (_backendInit->isFinished() && _hasMainWindow) {
              _createVideoReceivers();
-@@ -358,6 +368,7 @@ void VideoManager::_createVideoReceivers()
+@@ -358,6 +363,7 @@ void VideoManager::_createVideoReceivers()
          }
          source->setReceiver(receiver);
      }
@@ -2790,7 +2904,7 @@ index 8f71392..0a22fbe 100644
  }
  
  void VideoManager::_restartSources()
-@@ -365,6 +376,7 @@ void VideoManager::_restartSources()
+@@ -365,6 +371,7 @@ void VideoManager::_restartSources()
      for (VideoStreamController* source : std::as_const(_sources)) {
          source->restart();
      }
@@ -2798,7 +2912,7 @@ index 8f71392..0a22fbe 100644
  }
  
  void VideoManager::cleanup()
-@@ -378,6 +390,7 @@ void VideoManager::cleanup()
+@@ -378,6 +385,7 @@ void VideoManager::cleanup()
      for (VideoStreamController* source : std::as_const(_sources)) {
          source->shutDown();
      }
@@ -2806,7 +2920,7 @@ index 8f71392..0a22fbe 100644
  }
  
  void VideoManager::startVideo()
-@@ -399,6 +412,7 @@ void VideoManager::stopVideo()
+@@ -399,6 +407,7 @@ void VideoManager::stopVideo()
      for (VideoStreamController* source : std::as_const(_sources)) {
          source->stop();
      }
@@ -2814,15 +2928,15 @@ index 8f71392..0a22fbe 100644
  }
  
  void VideoManager::startRecording(const QString& baseName)
-@@ -586,6 +600,7 @@ void VideoManager::_updateStateNow()
+@@ -586,6 +595,7 @@ void VideoManager::_updateStateNow()
      for (VideoStreamController* source : std::as_const(_sources)) {
          source->setEnabled(streamWanted && !_videoStopped && ((source != _thermalStream) || !cameraOnMain));
      }
-+    _cameraList->update(streamWanted && !_videoStopped, autoStreamConfigured);
++    _cameraList->update(streamWanted && !_videoStopped);
      // Once the sources are enabled or not, which tells whether the one that plays a thermal stream wants it.
      _nameExtraStreams();
      // After the extra streams: they leave the display first.
-@@ -800,4 +815,5 @@ void VideoManager::_reconnectStreams()
+@@ -800,4 +810,5 @@ void VideoManager::_reconnectStreams()
      for (VideoStreamController* source : std::as_const(_sources)) {
          source->reconnectNow();
      }

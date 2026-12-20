@@ -26,6 +26,7 @@ function Shot($name) {
     for ($i = 0; $i -lt $text.Length; $i += 2000) { Write-Host "IMG:${name}:$($text.Substring($i, [Math]::Min(2000, $text.Length - $i)))" }
 }
 function Click($x, $y) { [W.U]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -m 300; [W.U]::mouse_event(2,0,0,0,0); Start-Sleep -m 100; [W.U]::mouse_event(4,0,0,0,0); Start-Sleep -m 700 }
+function DoubleClick($x, $y) { [W.U]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -m 300; 1..2 | ForEach-Object { [W.U]::mouse_event(2,0,0,0,0); Start-Sleep -m 30; [W.U]::mouse_event(4,0,0,0,0); Start-Sleep -m 60 }; Start-Sleep -m 900 }
 function Drag($x, $y, $x2, $y2) {
     [W.U]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -m 300; [W.U]::mouse_event(2,0,0,0,0)
     1..20 | ForEach-Object { [W.U]::SetCursorPos($x + ($x2-$x)*$_/20, $y + ($y2-$y)*$_/20) | Out-Null; Start-Sleep -m 30 }
@@ -57,6 +58,10 @@ if ($text -match 'firstRunPromptIdsShown=') { $text = $text -replace 'firstRunPr
 $text += "`r`n[VideoCameraList]`r`ncameras=`"" + $cams.Replace('"','\"') + "`"`r`nstreamUrl=rtmp://127.0.0.1:1935/live/test`r`n"
 # The test machine has no graphics card.
 $video = "forceVideoDecoder=1`r`nforceCpuVideoPath=true"
+if ($env:OLD_SETTINGS -eq 'true') {
+    # As the first version left them: its full-size camera was the video source.
+    $video += "`r`nvideoSource=RTSP Video Stream`r`nrtspUrl=rtspt://user:secret@127.0.0.1:8554/front"
+}
 if ($text -match '\[Video\]') { $text = $text -replace '\[Video\]', "[Video]`r`n$video" } else { $text += "`r`n[Video]`r`n$video`r`n" }
 [IO.File]::WriteAllText($ini, $text)
 

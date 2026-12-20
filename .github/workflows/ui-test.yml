@@ -27,6 +27,7 @@ jobs:
         sound: [decoder, no-decoder]
     env:
       GH_TOKEN: ${{ github.token }}
+      OLD_SETTINGS: ${{ matrix.sound == 'no-decoder' }}
     steps:
       - uses: actions/checkout@v7
       - name: Install
