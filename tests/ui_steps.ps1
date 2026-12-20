@@ -14,3 +14,4 @@ Click 61 539; Start-Sleep 5; Shot '8-video'
 [W.U]::SetCursorPos(400, 400) | Out-Null
 1..5 | ForEach-Object { [W.U]::mouse_event(0x0800, 0, 0, [uint32]([uint32]::MaxValue - 119), 0); Start-Sleep -m 150 }
 Start-Sleep 1; Shot '9-video-down'
+Click 612 432; Start-Sleep 2; Shot 'a-added'
