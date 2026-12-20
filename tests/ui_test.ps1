@@ -73,7 +73,7 @@ $base = 'https://firmware.ardupilot.org/Tools/MissionPlanner/sitl'
 $page = (Invoke-WebRequest "$base/" -UseBasicParsing).Content
 $files = [regex]::Matches($page, '([\w.+-]+\.(dll|elf|exe))\b') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 Write-Host "sitl files: $files"
-$files | Where-Object { $_ -match '\.dll$|Rover' } | ForEach-Object { Invoke-WebRequest "$base/$_" -OutFile "sitl\$_" }
+$files | Where-Object { $_ -match '^cyg.*\.dll$|^ArduRover' } | ForEach-Object { Invoke-WebRequest "$base/$_" -OutFile "sitl\$_" }
 $rover = Get-ChildItem sitl -Filter *Rover* | Select-Object -First 1
 Copy-Item $rover.FullName sitl\rover.exe
 Invoke-WebRequest https://raw.githubusercontent.com/ArduPilot/ardupilot/master/Tools/autotest/default_params/rover.parm -OutFile sitl\rover.parm
