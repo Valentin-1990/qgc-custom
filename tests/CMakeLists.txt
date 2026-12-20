@@ -11,3 +11,9 @@ target_include_directories(restream_test PRIVATE stubs "${P}" "${QGC_SOURCE}/src
 target_compile_options(restream_test PRIVATE -Wall -Wextra -fsanitize=address,undefined)
 target_link_options(restream_test PRIVATE -fsanitize=address,undefined)
 target_link_libraries(restream_test PRIVATE Qt6::Core PkgConfig::GST)
+
+add_executable(talk_test talk_test.cc "${P}/AudioTalker.cc" "${P}/AudioTalker.h")
+target_include_directories(talk_test PRIVATE stubs "${P}" "${QGC_SOURCE}/src/VideoManager/GStreamer/Runtime")
+target_compile_options(talk_test PRIVATE -Wall -Wextra -fsanitize=address,undefined)
+target_link_options(talk_test PRIVATE -fsanitize=address,undefined)
+target_link_libraries(talk_test PRIVATE Qt6::Core PkgConfig::GST)

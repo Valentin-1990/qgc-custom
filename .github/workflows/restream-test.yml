@@ -1,6 +1,6 @@
 name: Restream test
 
-# Runs the stream's code against a local RTMP server.
+# Runs the stream's code against a local RTMP server, and the talk's against a local RTSP server.
 on:
   push:
     branches: [main]
@@ -37,7 +37,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qt6-base-dev cmake g++ pkg-config ffmpeg openssl glib-networking \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-rtsp
       - name: Build
         run: |
           cmake -S _custom/tests -B build-test -DQGC_SOURCE="$PWD"
@@ -62,3 +62,4 @@ jobs:
             all_others:
           Y
           ../build-test/restream_test
+          ../build-test/talk_test

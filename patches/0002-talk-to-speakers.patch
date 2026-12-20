@@ -1,0 +1,934 @@
+diff --git a/.github/build-config.json b/.github/build-config.json
+index 3fb86cb..750b403 100644
+--- a/.github/build-config.json
++++ b/.github/build-config.json
+@@ -58,17 +58,20 @@
+         "isomp4",
+         "jpeg",
+         "jpegformat",
++        "level",
+         "libav",
+         "matroska",
+         "mpegtsdemux",
+         "mulaw",
+         "opengl",
+         "openh264",
++        "opus",
+         "playback",
+         "rtmp2",
+         "rtp",
+         "rtpmanager",
+         "rtsp",
++        "rtspclientsink",
+         "sdpelem",
+         "tcp",
+         "typefindfunctions",
+diff --git a/src/VideoManager/Cameras/VideoCameraList.cc b/src/VideoManager/Cameras/VideoCameraList.cc
+index 92144d2..fb85e8f 100644
+--- a/src/VideoManager/Cameras/VideoCameraList.cc
++++ b/src/VideoManager/Cameras/VideoCameraList.cc
+@@ -24,6 +24,7 @@
+ #include "VideoStreamResolver.h"
+ 
+ #ifdef QGC_GST_STREAMING
++#include "AudioTalker.h"
+ #include "RtmpRestreamer.h"
+ #include "StreamTap.h"
+ #endif
+@@ -211,6 +212,25 @@ void VideoCamera::setAudio(bool audio)
+     }
+ }
+ 
++bool VideoCamera::talkUrlValid() const
++{
++#ifdef QGC_GST_STREAMING
++    return AudioTalker::isValidUrl(_talkUrl);
++#else
++    return false;
++#endif
++}
++
++void VideoCamera::setTalkUrl(const QString& url)
++{
++    const QString trimmed = url.trimmed();
++    if (trimmed != _talkUrl) {
++        _talkUrl = trimmed;
++        emit talkUrlChanged();
++        _list->_onCameraEdited(this);
++    }
++}
++
+ void VideoCamera::setGeometry(const QRectF& geometry)
+ {
+     const double width = std::clamp(geometry.width(), kMinWindowSize, 1.0);
+@@ -234,6 +254,9 @@ VideoCameraList::VideoCameraList(VideoSettings* videoSettings, QObject* parent)
+ #ifdef QGC_GST_STREAMING
+     _restreamer = new RtmpRestreamer(this);
+     (void) connect(_restreamer, &RtmpRestreamer::stateChanged, this, &VideoCameraList::streamStateChanged);
++    _talker = new AudioTalker(this);
++    (void) connect(_talker, &AudioTalker::stateChanged, this, &VideoCameraList::_onTalkerStateChanged);
++    (void) connect(_talker, &AudioTalker::levelChanged, this, &VideoCameraList::talkLevelChanged);
+ #endif
+     _load();
+     _takeBackVideoSource();
+@@ -285,6 +308,9 @@ void VideoCameraList::removeCamera(VideoCamera* camera)
+     if (camera == _streamCamera) {
+         stopStream();
+     }
++    if (camera == _talkCamera) {
++        stopTalking();
++    }
+     if (camera == _expandedCamera) {
+         setExpandedCamera(nullptr);
+     }
+@@ -349,6 +375,9 @@ void VideoCameraList::_onCameraEdited(VideoCamera* camera)
+     if ((camera == _streamCamera) && _streamRequested && !camera->usable()) {
+         stopStream();
+     }
++    if ((camera == _talkCamera) && (!camera->enabled() || !camera->talkUrlValid() || (camera->talkUrl() != _talkingTo))) {
++        stopTalking();
++    }
+     _ensureStreamCamera();
+     scheduleApply();
+ }
+@@ -505,6 +534,99 @@ QString VideoCameraList::streamError() const
+ #endif
+ }
+ 
++void VideoCameraList::startTalking(VideoCamera* camera)
++{
++    if (!camera || !_cameras->contains(camera) || (camera == _talkCamera)) {
++        return;
++    }
++    if (!camera->talkUrlValid()) {
++        QGC::showAppMessage(tr("Set the speaker's address of %1 in the Video settings first.").arg(camera->name()));
++        return;
++    }
++#ifdef QGC_GST_STREAMING
++    _setTalkCamera(camera);
++    _talkingTo = camera->talkUrl();
++    _talker->start(_talkingTo);
++#endif
++}
++
++void VideoCameraList::stopTalking()
++{
++    if (!_talkCamera) {
++        return;
++    }
++    _setTalkCamera(nullptr);
++#ifdef QGC_GST_STREAMING
++    _talker->stop();
++#endif
++}
++
++void VideoCameraList::_setTalkCamera(VideoCamera* camera)
++{
++    VideoCamera* const former = _talkCamera;
++    _talkCamera = camera;
++    for (VideoCamera* const changed : {former, camera}) {
++        if (changed) {
++            changed->_talking = (changed == camera);
++            emit changed->talkingChanged();
++        }
++    }
++    emit talkStateChanged();
++}
++
++void VideoCameraList::_onTalkerStateChanged()
++{
++#ifdef QGC_GST_STREAMING
++    if ((_talker->state() == AudioTalker::State::Failed) && _talkCamera) {
++        QGC::showAppMessage(QStringLiteral("%1: %2").arg(_talkCamera->name(), _talker->errorText()));
++        _setTalkCamera(nullptr);
++        return;
++    }
++#endif
++    emit talkStateChanged();
++}
++
++VideoCameraList::TalkState VideoCameraList::talkState() const
++{
++#ifdef QGC_GST_STREAMING
++    if (_talkCamera) {
++        switch (_talker->state()) {
++            case AudioTalker::State::Connecting:
++                return TalkState::TalkConnecting;
++            case AudioTalker::State::Live:
++                return TalkState::Talking;
++            case AudioTalker::State::Off:
++            case AudioTalker::State::Failed:
++                break;
++        }
++    }
++#endif
++    return TalkState::NotTalking;
++}
++
++double VideoCameraList::talkLevel() const
++{
++#ifdef QGC_GST_STREAMING
++    return _talker->level();
++#else
++    return 0;
++#endif
++}
++
++QString VideoCameraList::talkUrlFor(const QString& url)
++{
++    const QUrl parsed(url.trimmed());
++    if (!parsed.isValid() || !parsed.scheme().startsWith(QLatin1String("rtsp"), Qt::CaseInsensitive) || parsed.host().isEmpty()) {
++        return {};
++    }
++    QUrl talk;
++    talk.setScheme(QStringLiteral("rtsp"));
++    talk.setHost(parsed.host());
++    talk.setPort(parsed.port());
++    talk.setPath(QStringLiteral("/talk"));
++    return talk.toString();
++}
++
+ QString VideoCameraList::maskedUrl(const QString& url)
+ {
+     const qsizetype authority = url.indexOf(QLatin1String("://"));
+@@ -587,8 +709,10 @@ void VideoCameraList::shutDown()
+ {
+     _receiverFactory = nullptr;
+     _streamRequested = false;
++    _talkCamera = nullptr;
+ #ifdef QGC_GST_STREAMING
+     _restreamer->shutDown();
++    _talker->shutDown();
+ #endif
+     for (VideoCamera* const camera : _list()) {
+         camera->stream()->shutDown();
+@@ -620,6 +744,7 @@ void VideoCameraList::_load()
+         camera->setSubUrl(json[QLatin1StringView("subUrl")].toString());
+         camera->setTcp(json[QLatin1StringView("tcp")].toBool(true));
+         camera->setAudio(json[QLatin1StringView("audio")].toBool(true));
++        camera->setTalkUrl(json[QLatin1StringView("talkUrl")].toString());
+         const QJsonArray geometry = json[QLatin1StringView("geometry")].toArray();
+         if (geometry.size() == 4) {
+             camera->setGeometry(QRectF(geometry[0].toDouble(), geometry[1].toDouble(), geometry[2].toDouble(), geometry[3].toDouble()));
+@@ -651,6 +776,7 @@ void VideoCameraList::_save() const
+             {QStringLiteral("subUrl"), camera->subUrl()},
+             {QStringLiteral("tcp"), camera->tcp()},
+             {QStringLiteral("audio"), camera->audio()},
++            {QStringLiteral("talkUrl"), camera->talkUrl()},
+             {QStringLiteral("geometry"), QJsonArray{geometry.x(), geometry.y(), geometry.width(), geometry.height()}},
+         });
+     }
+diff --git a/src/VideoManager/Cameras/VideoCameraList.h b/src/VideoManager/Cameras/VideoCameraList.h
+index 6817ce4..6ad1946 100644
+--- a/src/VideoManager/Cameras/VideoCameraList.h
++++ b/src/VideoManager/Cameras/VideoCameraList.h
+@@ -15,6 +15,7 @@
+ #include "VideoReceiver.h"
+ 
+ class QmlObjectListModel;
++class AudioTalker;
+ class RtmpRestreamer;
+ class StreamTap;
+ class VideoRecordingService;
+@@ -41,13 +42,19 @@ class VideoCamera : public QObject
+     Q_PROPERTY(bool    tcp       READ tcp       WRITE setTcp       NOTIFY tcpChanged       FINAL)
+     /// Has the camera send its sound, which is heard only while the camera is listened to.
+     Q_PROPERTY(bool    audio     READ audio     WRITE setAudio     NOTIFY audioChanged     FINAL)
++    /// Where the user's voice goes to be played by the vehicle's speakers: an RTSP path that records, as a Pi Bridge's
++    /// "talk"; empty for none.
++    Q_PROPERTY(QString talkUrl   READ talkUrl   WRITE setTalkUrl   NOTIFY talkUrlChanged   FINAL)
+     /// The window's place, in fractions of the view.
+     Q_PROPERTY(QRectF  geometry  READ geometry  WRITE setGeometry  NOTIFY geometryChanged  FINAL)
+     Q_PROPERTY(bool    mainUrlValid READ mainUrlValid              NOTIFY mainUrlChanged   FINAL)
+     Q_PROPERTY(bool    subUrlValid  READ subUrlValid               NOTIFY subUrlChanged    FINAL)
++    Q_PROPERTY(bool    talkUrlValid READ talkUrlValid              NOTIFY talkUrlChanged   FINAL)
+     /// Fills the Fly View, in place of its window: see VideoCameraList::expandedCamera.
+     Q_PROPERTY(bool    expanded     READ expanded                  NOTIFY expandedChanged    FINAL)
+     Q_PROPERTY(bool    listening    READ listening                 NOTIFY listeningChanged   FINAL)
++    /// The user's voice goes to this camera's speakers: see VideoCameraList::talkState.
++    Q_PROPERTY(bool    talking      READ talking                   NOTIFY talkingChanged     FINAL)
+     /// Asked to record: from startRecording() until the recording ends, also while it waits for video.
+     Q_PROPERTY(bool    recordRequested READ recordRequested        NOTIFY recordingChanged   FINAL)
+     /// Video goes into a file.
+@@ -80,16 +87,22 @@ class VideoCamera : public QObject
+ 
+     bool audio() const { return _audio; }
+ 
++    QString talkUrl() const { return _talkUrl; }
++
+     QRectF geometry() const { return _geometry; }
+ 
+     bool mainUrlValid() const { return isValidUrl(_mainUrl); }
+ 
+     bool subUrlValid() const { return _subUrl.isEmpty() || isValidUrl(_subUrl); }
+ 
++    bool talkUrlValid() const;
++
+     bool expanded() const { return _expanded; }
+ 
+     bool listening() const { return _listening; }
+ 
++    bool talking() const { return _talking; }
++
+     bool recordRequested() const { return _recordRequested; }
+ 
+     bool recording() const { return !_recordingFile.isEmpty(); }
+@@ -110,6 +123,7 @@ class VideoCamera : public QObject
+     void setSubUrl(const QString& url);
+     void setTcp(bool tcp);
+     void setAudio(bool audio);
++    void setTalkUrl(const QString& url);
+     void setGeometry(const QRectF& geometry);
+ 
+ signals:
+@@ -119,9 +133,11 @@ class VideoCamera : public QObject
+     void subUrlChanged();
+     void tcpChanged();
+     void audioChanged();
++    void talkUrlChanged();
+     void geometryChanged();
+     void expandedChanged();
+     void listeningChanged();
++    void talkingChanged();
+     void recordingChanged();
+     void recordedSecondsChanged();
+ 
+@@ -141,9 +157,11 @@ class VideoCamera : public QObject
+     QString _subUrl;
+     bool _tcp = true;
+     bool _audio = true;
++    QString _talkUrl;
+     QRectF _geometry;
+     bool _expanded = false;
+     bool _listening = false;
++    bool _talking = false;
+     VideoRecordingService* const _recorder;
+     bool _recordRequested = false;
+     QString _recordingFile;
+@@ -153,7 +171,8 @@ class VideoCamera : public QObject
+ 
+ /// The network cameras the user listed. Each plays in a window over the Fly View, or fills it: expandedCamera. One
+ /// camera at a time is heard, and one can be streamed on to an RTMP server, by RtmpRestreamer, while it plays: it then
+-/// plays its main stream whatever its size, so the camera sends that one once.
++/// plays its main stream whatever its size, so the camera sends that one once. The user talks, by AudioTalker, to the
++/// speakers of one camera at a time.
+ ///
+ /// Stored in QSettings as the user edits.
+ class VideoCameraList : public QObject
+@@ -176,6 +195,11 @@ class VideoCameraList : public QObject
+     Q_PROPERTY(bool         streamRequested    READ streamRequested                           NOTIFY streamStateChanged   FINAL)
+     Q_PROPERTY(StreamState  streamState        READ streamState                               NOTIFY streamStateChanged   FINAL)
+     Q_PROPERTY(QString      streamError        READ streamError                               NOTIFY streamStateChanged   FINAL)
++    /// The camera the user talks to, from startTalking() until stopTalking() or a failure, which the user is told of.
++    Q_PROPERTY(VideoCamera* talkCamera         READ talkCamera                                NOTIFY talkStateChanged     FINAL)
++    Q_PROPERTY(TalkState    talkState          READ talkState                                 NOTIFY talkStateChanged     FINAL)
++    /// The microphone's loudness, 0 to 1, while the user talks.
++    Q_PROPERTY(double       talkLevel          READ talkLevel                                 NOTIFY talkLevelChanged     FINAL)
+     // clang-format on
+ 
+ public:
+@@ -191,6 +215,15 @@ class VideoCameraList : public QObject
+     };
+     Q_ENUM(StreamState)
+ 
++    /// Named apart from StreamState's values, which QML finds by name alone.
++    enum class TalkState : uint8_t
++    {
++        NotTalking,
++        TalkConnecting,
++        Talking,
++    };
++    Q_ENUM(TalkState)
++
+     explicit VideoCameraList(VideoSettings* videoSettings, QObject* parent = nullptr);
+     ~VideoCameraList() override;
+ 
+@@ -202,6 +235,12 @@ class VideoCameraList : public QObject
+     Q_INVOKABLE void stopStream();
+     /// @p url with the password hidden, for display.
+     Q_INVOKABLE static QString maskedUrl(const QString& url);
++    /// Sends the microphone to @p camera's speakers, and to theirs alone.
++    Q_INVOKABLE void startTalking(VideoCamera* camera);
++    Q_INVOKABLE void stopTalking();
++    /// The speakers' address of a Pi Bridge that a camera of @p url plays through: its "talk" path, without the
++    /// password; empty for an address that isn't RTSP.
++    Q_INVOKABLE static QString talkUrlFor(const QString& url);
+ 
+     QmlObjectListModel* cameras() const { return _cameras; }
+ 
+@@ -220,6 +259,11 @@ class VideoCameraList : public QObject
+     StreamState streamState() const;
+     QString streamError() const;
+ 
++    VideoCamera* talkCamera() const { return _talkCamera; }
++
++    TalkState talkState() const;
++    double talkLevel() const;
++
+     void setExpandedCamera(VideoCamera* camera);
+     void setStreamUrl(const QString& url);
+     void setStreamCamera(VideoCamera* camera);
+@@ -244,6 +288,8 @@ class VideoCameraList : public QObject
+     void streamCameraChanged();
+     void streamAudioChanged();
+     void streamStateChanged();
++    void talkStateChanged();
++    void talkLevelChanged();
+ 
+ private:
+     friend class VideoCamera;
+@@ -259,15 +305,21 @@ class VideoCameraList : public QObject
+     void _setListening(VideoCamera* camera);
+     void _ensureStreamCamera();
+     void _restartStream();
++    void _setTalkCamera(VideoCamera* camera);
++    void _onTalkerStateChanged();
+     void _load();
+     void _save() const;
+ 
+     VideoSettings* const _videoSettings;
+     QmlObjectListModel* const _cameras;
+     RtmpRestreamer* _restreamer = nullptr;
++    AudioTalker* _talker = nullptr;
+     std::function<VideoReceiver*(QObject*)> _receiverFactory;
+     QPointer<VideoCamera> _expandedCamera;
+     QPointer<VideoCamera> _streamCamera;
++    QPointer<VideoCamera> _talkCamera;
++    /// The address the talk went to, which an edit of the camera's may change.
++    QString _talkingTo;
+     QString _streamUrl;
+     bool _streamAudio = false;
+     bool _streamRequested = false;
+diff --git a/src/VideoManager/GStreamer/CMakeLists.txt b/src/VideoManager/GStreamer/CMakeLists.txt
+index 5da1770..043d1fe 100644
+--- a/src/VideoManager/GStreamer/CMakeLists.txt
++++ b/src/VideoManager/GStreamer/CMakeLists.txt
+@@ -143,6 +143,8 @@ target_sources(
+         # Pipeline: the receiver, its worker, sessions and branches.
+         Pipeline/AudioBranch.cc
+         Pipeline/AudioBranch.h
++        Pipeline/AudioTalker.cc
++        Pipeline/AudioTalker.h
+         Pipeline/BranchContext.h
+         Pipeline/DecodingBranch.cc
+         Pipeline/DecodingBranch.h
+diff --git a/src/VideoManager/GStreamer/Pipeline/AudioTalker.cc b/src/VideoManager/GStreamer/Pipeline/AudioTalker.cc
+new file mode 100644
+index 0000000..205fa88
+--- /dev/null
++++ b/src/VideoManager/GStreamer/Pipeline/AudioTalker.cc
+@@ -0,0 +1,243 @@
++#include "AudioTalker.h"
++
++#include <algorithm>
++#include <chrono>
++#include <optional>
++
++#include <QtCore/QThreadPool>
++#include <QtCore/QUrl>
++
++#include "QGCLoggingCategory.h"
++
++QGC_LOGGING_CATEGORY(AudioTalkerLog, "Video.AudioTalker")
++
++namespace {
++
++using namespace std::chrono_literals;
++
++constexpr std::chrono::milliseconds kTalkPollInterval = 50ms;
++constexpr qint64 kTalkConnectTimeoutMs = 8'000;
++/// Opus packets, 20 ms each, that went out before the session counts as live.
++constexpr quint64 kTalkSentWhenLive = 5;
++constexpr GstClockTime kTalkEndOfStreamTimeout = 1500 * GST_MSECOND;
++/// The loudness meter's floor: quieter is silence.
++constexpr double kTalkSilenceDb = -60.0;
++
++/// Stops @p pipeline, @p graceful: after the server has the sound to its end. Blocks.
++void stopTalkPipeline(GstElement* pipeline, bool graceful)
++{
++    // Not after an error: the source's thread may then be stuck in the sink, and the end of stream would wait for it.
++    if (graceful && gst_element_send_event(pipeline, gst_event_new_eos())) {
++        const GStreamer::GstBusPtr bus = GStreamer::adoptBus(gst_element_get_bus(pipeline));
++        const GStreamer::GstMessagePtr ended =
++            GStreamer::adoptMessage(gst_bus_timed_pop_filtered(bus.get(), kTalkEndOfStreamTimeout, static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR)));
++    }
++    (void) gst_element_set_state(pipeline, GST_STATE_NULL);
++}
++
++/// The loudest channel's RMS of a level element's message, in dB; nullopt for another message.
++std::optional<double> talkLevelDb(GstMessage* message)
++{
++    const GstStructure* const structure = gst_message_get_structure(message);
++    if (!structure || !gst_structure_has_name(structure, "level")) {
++        return std::nullopt;
++    }
++    const GValue* const rms = gst_structure_get_value(structure, "rms");
++    if (!rms) {
++        return std::nullopt;
++    }
++    double loudest = kTalkSilenceDb;
++    // The level element gives its values as a GValueArray, which has no replacement in its messages.
++    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++    const auto* const channels = static_cast<const GValueArray*>(g_value_get_boxed(rms));
++    for (guint i = 0; channels && (i < channels->n_values); ++i) {
++        loudest = std::max(loudest, g_value_get_double(g_value_array_get_nth(const_cast<GValueArray*>(channels), i)));
++    }
++    G_GNUC_END_IGNORE_DEPRECATIONS
++    return loudest;
++}
++
++}  // namespace
++
++AudioTalker::AudioTalker(QObject* parent, const QByteArray& sourceDescription)
++    : QObject(parent)
++    , _sourceDescription(sourceDescription)
++{
++    _pollTimer.setInterval(kTalkPollInterval);
++    (void) connect(&_pollTimer, &QTimer::timeout, this, &AudioTalker::_poll);
++}
++
++AudioTalker::~AudioTalker()
++{
++    shutDown();
++}
++
++void AudioTalker::shutDown()
++{
++    _pollTimer.stop();
++    if (_pipeline) {
++        stopTalkPipeline(_pipeline.get(), _state == State::Live);
++        _pipeline.reset();
++    }
++}
++
++bool AudioTalker::isValidUrl(const QString& url)
++{
++    const QUrl parsed(url);
++    return parsed.isValid() && (parsed.scheme().compare(QLatin1String("rtsp"), Qt::CaseInsensitive) == 0) && !parsed.host().isEmpty() && (parsed.path().size() > 1);
++}
++
++void AudioTalker::start(const QString& url)
++{
++    stop();
++    if (!isValidUrl(url)) {
++        _setState(State::Failed, tr("The speaker's address must start with rtsp:// and name a path."));
++        return;
++    }
++
++    // clang-format off
++    const QByteArray description = _sourceDescription +
++        " ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=1"
++        " ! level name=level interval=100000000"
++        " ! opusenc name=encoder bitrate=32000 audio-type=voice frame-size=20"
++        " ! rtspclientsink name=out protocols=tcp latency=0";
++    // clang-format on
++
++    GError* rawError = nullptr;
++    GStreamer::GstElementPtr pipeline = GStreamer::adoptFloating(gst_parse_launch_full(description.constData(), nullptr, GST_PARSE_FLAG_FATAL_ERRORS, &rawError));
++    const GStreamer::GErrorPtr parseError = GStreamer::adoptError(rawError);
++    if (!pipeline || parseError) {
++        qCWarning(AudioTalkerLog) << "Unable to build the talk pipeline:" << (parseError ? parseError->message : "(none)");
++        _setState(State::Failed, tr("A component needed to talk is missing."));
++        return;
++    }
++
++    const GStreamer::GstElementPtr sink = GStreamer::adoptElement(gst_bin_get_by_name(GST_BIN(pipeline.get()), "out"));
++    const GStreamer::GstElementPtr encoder = GStreamer::adoptElement(gst_bin_get_by_name(GST_BIN(pipeline.get()), "encoder"));
++    const GStreamer::GstPadPtr encoded = GStreamer::adoptPad(encoder ? gst_element_get_static_pad(encoder.get(), "src") : nullptr);
++    if (!sink || !encoded) {
++        _setState(State::Failed, tr("Unable to start talking."));
++        return;
++    }
++    g_object_set(sink.get(), "location", url.toUtf8().constData(), nullptr);
++
++    // The sink takes the sound only once the server records it: what passed the encoder went out.
++    _sent = std::make_shared<std::atomic<quint64>>(0);
++    (void) gst_pad_add_probe(encoded.get(), GST_PAD_PROBE_TYPE_BUFFER, _sentProbe, new std::shared_ptr<std::atomic<quint64>>(_sent),
++                             [](gpointer data) { delete static_cast<std::shared_ptr<std::atomic<quint64>>*>(data); });
++
++    _pipeline = std::move(pipeline);
++    _setState(State::Connecting);
++    _startTimer.start();
++    _pollTimer.start();
++    if (gst_element_set_state(_pipeline.get(), GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
++        _pollBus();
++        if (_pipeline) {
++            _fail(tr("Unable to start talking."));
++        }
++        return;
++    }
++    qCDebug(AudioTalkerLog) << "Started";
++}
++
++void AudioTalker::stop()
++{
++    _pollTimer.stop();
++    _disposePipeline(_state == State::Live);
++    _setLevel(0);
++    _setState(State::Off);
++}
++
++void AudioTalker::_setState(State state, const QString& errorText)
++{
++    if ((state == _state) && (errorText == _errorText)) {
++        return;
++    }
++    _state = state;
++    _errorText = errorText;
++    qCDebug(AudioTalkerLog) << "state" << static_cast<int>(state) << errorText;
++    emit stateChanged();
++}
++
++void AudioTalker::_setLevel(double level)
++{
++    if (level != _level) {
++        _level = level;
++        emit levelChanged();
++    }
++}
++
++void AudioTalker::_disposePipeline(bool graceful)
++{
++    if (!_pipeline) {
++        return;
++    }
++    QThreadPool::globalInstance()->start([pipeline = _pipeline.release(), graceful]() {
++        stopTalkPipeline(pipeline, graceful);
++        gst_object_unref(pipeline);
++    });
++}
++
++void AudioTalker::_fail(const QString& text)
++{
++    _pollTimer.stop();
++    _disposePipeline(false);
++    _setLevel(0);
++    _setState(State::Failed, text);
++}
++
++void AudioTalker::_poll()
++{
++    if (!_pipeline) {
++        return;
++    }
++    _pollBus();
++    if (!_pipeline) {
++        return;
++    }
++    if (_sent->load() >= kTalkSentWhenLive) {
++        _setState(State::Live);
++    } else if (_startTimer.elapsed() > kTalkConnectTimeoutMs) {
++        _fail(tr("The speaker doesn't respond."));
++    }
++}
++
++void AudioTalker::_pollBus()
++{
++    const GStreamer::GstBusPtr bus = GStreamer::adoptBus(gst_element_get_bus(_pipeline.get()));
++    while (const GStreamer::GstMessagePtr message = GStreamer::adoptMessage(gst_bus_pop(bus.get()))) {
++        switch (GST_MESSAGE_TYPE(message.get())) {
++            case GST_MESSAGE_ELEMENT:
++                if (const std::optional<double> db = talkLevelDb(message.get())) {
++                    _setLevel(std::clamp((*db - kTalkSilenceDb) / -kTalkSilenceDb, 0.0, 1.0));
++                }
++                break;
++            case GST_MESSAGE_LATENCY:
++                (void) gst_bin_recalculate_latency(GST_BIN(_pipeline.get()));
++                break;
++            case GST_MESSAGE_ERROR: {
++                const auto [error, debug] = GStreamer::parseMessageError(message.get());
++                const char* const source = GST_OBJECT_NAME(GST_MESSAGE_SRC(message.get()));
++                qCWarning(AudioTalkerLog) << "Talk error from" << source
++                                          << "domain:" << (error ? g_quark_to_string(error->domain) : "(none)")
++                                          << "code:" << (error ? error->code : -1);
++                if (g_error_matches(error.get(), GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_NOT_AUTHORIZED)) {
++                    _fail(tr("The speaker refused the sound."));
++                } else if (g_str_has_prefix(source, "out") || (g_strcmp0(source, "rtspbin") == 0)) {
++                    _fail(tr("No connection to the speaker."));
++                } else {
++                    _fail(tr("The microphone can't be used."));
++                }
++                return;
++            }
++            default:
++                break;
++        }
++    }
++}
++
++GstPadProbeReturn AudioTalker::_sentProbe(GstPad* /*pad*/, GstPadProbeInfo* /*info*/, gpointer data)
++{
++    ++(**static_cast<std::shared_ptr<std::atomic<quint64>>*>(data));
++    return GST_PAD_PROBE_OK;
++}
+diff --git a/src/VideoManager/GStreamer/Pipeline/AudioTalker.h b/src/VideoManager/GStreamer/Pipeline/AudioTalker.h
+new file mode 100644
+index 0000000..5ac5c3e
+--- /dev/null
++++ b/src/VideoManager/GStreamer/Pipeline/AudioTalker.h
+@@ -0,0 +1,81 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++
++#include <gst/gst.h>
++
++#include <QtCore/QByteArray>
++#include <QtCore/QElapsedTimer>
++#include <QtCore/QObject>
++#include <QtCore/QString>
++#include <QtCore/QTimer>
++
++#include "GstScoped.h"
++
++/// \brief Sends the microphone's sound to an RTSP server, which records it (RTSP RECORD), as Opus: the voice the
++/// vehicle's speakers play, as a Pi Bridge does with its "talk" path.
++///
++/// One session per start(): a session that fails is not retried, so a voice the user believes heard never goes out
++/// late. Ending a session, which waits for the server, happens on the thread pool.
++///
++/// Threading: the GUI thread.
++class AudioTalker : public QObject
++{
++    Q_OBJECT
++
++public:
++    enum class State : uint8_t
++    {
++        Off,
++        Connecting,
++        Live,
++        Failed,  ///< errorText() tells why.
++    };
++
++    /// @p sourceDescription: the gst-launch description of the sound's source; the system's default microphone unless
++    /// a test gives another.
++    explicit AudioTalker(QObject* parent = nullptr, const QByteArray& sourceDescription = QByteArrayLiteral("autoaudiosrc"));
++    ~AudioTalker() override;
++
++    /// An rtsp:// URL with a host and a path.
++    static bool isValidUrl(const QString& url);
++
++    /// Sends the microphone to @p url until stop(), replacing any current session.
++    void start(const QString& url);
++    void stop();
++    /// stop() that returns once the session with the server has ended, for when the application goes away.
++    void shutDown();
++
++    State state() const { return _state; }
++
++    QString errorText() const { return _errorText; }
++
++    /// The microphone's loudness, 0 to 1, while a session runs.
++    double level() const { return _level; }
++
++signals:
++    void stateChanged();
++    void levelChanged();
++
++private:
++    void _poll();
++    void _pollBus();
++    void _fail(const QString& text);
++    void _setState(State state, const QString& errorText = QString());
++    void _setLevel(double level);
++    /// Stops the pipeline on the thread pool, @p graceful: with the end of the sound sent first.
++    void _disposePipeline(bool graceful);
++
++    static GstPadProbeReturn _sentProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data);
++
++    const QByteArray _sourceDescription;
++    State _state = State::Off;
++    QString _errorText;
++    double _level = 0;
++    GStreamer::GstElementPtr _pipeline;
++    std::shared_ptr<std::atomic<quint64>> _sent = std::make_shared<std::atomic<quint64>>(0);
++    QTimer _pollTimer;
++    QElapsedTimer _startTimer;
++};
+diff --git a/src/VideoManager/Qml/CMakeLists.txt b/src/VideoManager/Qml/CMakeLists.txt
+index 3545d06..a6e03ea 100644
+--- a/src/VideoManager/Qml/CMakeLists.txt
++++ b/src/VideoManager/Qml/CMakeLists.txt
+@@ -17,6 +17,7 @@ qt_add_qml_module(
+         CameraPinchZoom.qml
+         CameraRecordButton.qml
+         CameraStreamPanel.qml
++        CameraTalkButton.qml
+         CameraUrlField.qml
+         CameraWindow.qml
+         CameraWindows.qml
+diff --git a/src/VideoManager/Qml/CameraListSettings.qml b/src/VideoManager/Qml/CameraListSettings.qml
+index 31f69fe..dcc5ce9 100644
+--- a/src/VideoManager/Qml/CameraListSettings.qml
++++ b/src/VideoManager/Qml/CameraListSettings.qml
+@@ -90,6 +90,26 @@ ColumnLayout {
+                 onClicked:          cameraBox.camera.audio = checked
+             }
+ 
++            CameraUrlField {
++                Layout.fillWidth:   true
++                label:              qsTr("Speakers")
++                placeholder:        qsTr("Optional: rtsp://pi:8554/talk, to talk to the vehicle")
++                url:                cameraBox.camera ? cameraBox.camera.talkUrl : ""
++                valid:              !!cameraBox.camera && (cameraBox.camera.talkUrl === "" || cameraBox.camera.talkUrlValid)
++                onEdited: (url) => {
++                    if (cameraBox.camera) {
++                        cameraBox.camera.talkUrl = url
++                    }
++                }
++            }
++
++            QGCButton {
++                Layout.alignment:   Qt.AlignRight
++                text:               qsTr("Fill in from the camera's Pi Bridge")
++                visible:            !!cameraBox.camera && cameraBox.camera.talkUrl === "" && root.cameraList.talkUrlFor(cameraBox.camera.mainUrl) !== ""
++                onClicked:          cameraBox.camera.talkUrl = root.cameraList.talkUrlFor(cameraBox.camera.mainUrl)
++            }
++
+             RowLayout {
+                 Layout.fillWidth:   true
+                 spacing:            ScreenTools.defaultFontPixelWidth
+diff --git a/src/VideoManager/Qml/CameraTalkButton.qml b/src/VideoManager/Qml/CameraTalkButton.qml
+new file mode 100644
+index 0000000..e6db99f
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraTalkButton.qml
+@@ -0,0 +1,71 @@
++import QtQuick
++
++import QGroundControl
++import QGroundControl.Controls
++
++// Talks to a camera's speakers: held, while it is held; tapped, until it is tapped again. Orange while it connects,
++// red with the microphone's loudness below it while the voice goes out.
++MouseArea {
++    id: root
++
++    property VideoCamera camera
++    property VideoCameraList cameraList: QGroundControl.videoManager.cameraList
++    property real size: ScreenTools.defaultFontPixelHeight * 1.8
++
++    readonly property bool _talking: !!root.camera && root.camera.talking
++    readonly property bool _live: root._talking && (root.cameraList.talkState === VideoCameraList.Talking)
++    /// A press shorter than this is a tap.
++    readonly property int _tapMs: 400
++
++    property bool _wasTalking: false
++    property double _pressedAt: 0
++
++    width:          root.size
++    height:         root.size
++    hoverEnabled:   !ScreenTools.isMobile
++    cursorShape:    Qt.PointingHandCursor
++
++    onPressed: {
++        root._wasTalking = root._talking
++        root._pressedAt = Date.now()
++        if (!root._wasTalking) {
++            root.cameraList.startTalking(root.camera)
++        }
++    }
++    onReleased: {
++        if (root._wasTalking || ((Date.now() - root._pressedAt) >= root._tapMs)) {
++            root.cameraList.stopTalking()
++        }
++    }
++    onCanceled: {
++        if (!root._wasTalking) {
++            root.cameraList.stopTalking()
++        }
++    }
++
++    QGCPalette { id: qgcPal }
++
++    Rectangle {
++        anchors.fill:   parent
++        color:          root._live ? qgcPal.colorRed : (root._talking ? qgcPal.colorOrange : "white")
++        opacity:        root._talking ? 0.85 : (root.pressed ? 0.4 : (root.containsMouse ? 0.2 : 0))
++    }
++
++    QGCColoredImage {
++        anchors.centerIn:   parent
++        height:             root.size * 0.6
++        width:              height
++        sourceSize.height:  height
++        source:             "qrc:/InstrumentValueIcons/mic.svg"
++        color:              "white"
++    }
++
++    Rectangle {
++        anchors.left:   parent.left
++        anchors.bottom: parent.bottom
++        height:         Math.max(2, root.size * 0.08)
++        width:          parent.width * root.cameraList.talkLevel
++        color:          qgcPal.colorGreen
++        visible:        root._live
++    }
++}
+diff --git a/src/VideoManager/Qml/CameraWindow.qml b/src/VideoManager/Qml/CameraWindow.qml
+index 8534b5c..263e59f 100644
+--- a/src/VideoManager/Qml/CameraWindow.qml
++++ b/src/VideoManager/Qml/CameraWindow.qml
+@@ -125,6 +125,13 @@ Rectangle {
+                 camera: root.camera
+             }
+ 
++            CameraTalkButton {
++                size:       root._buttonSize
++                camera:     root.camera
++                cameraList: root.cameraList
++                visible:    root.camera.talkUrlValid
++            }
++
+             CameraIconButton {
+                 size:       root._buttonSize
+                 visible:    root.camera.audio
+diff --git a/src/VideoManager/Qml/CameraWindows.qml b/src/VideoManager/Qml/CameraWindows.qml
+index e3364cc..f2610a8 100644
+--- a/src/VideoManager/Qml/CameraWindows.qml
++++ b/src/VideoManager/Qml/CameraWindows.qml
+@@ -76,6 +76,13 @@ Item {
+                 camera: root._expandedCamera
+             }
+ 
++            CameraTalkButton {
++                size:       expandedBar._buttonSize
++                camera:     root._expandedCamera
++                cameraList: root.cameraList
++                visible:    !!root._expandedCamera && root._expandedCamera.talkUrlValid
++            }
++
+             CameraIconButton {
+                 size:       expandedBar._buttonSize
+                 visible:    !!root._expandedCamera && root._expandedCamera.audio
+diff --git a/tools/setup/gstreamer/config.py b/tools/setup/gstreamer/config.py
+index 445a8d3..c9ccbd0 100644
+--- a/tools/setup/gstreamer/config.py
++++ b/tools/setup/gstreamer/config.py
+@@ -72,6 +72,7 @@ PLUGIN_OPTIONS = {
+     "alsa": "gst-plugins-base:alsa",
+     "audioconvert": "gst-plugins-base:audioconvert",
+     "audioresample": "gst-plugins-base:audioresample",
++    "opus": "gst-plugins-base:opus",
+     "opengl": "gst-plugins-base:gl",
+     "playback": "gst-plugins-base:playback",
+     "tcp": "gst-plugins-base:tcp",
+@@ -84,6 +85,7 @@ PLUGIN_OPTIONS = {
+     "flv": "gst-plugins-good:flv",
+     "isomp4": "gst-plugins-good:isomp4",
+     "jpeg": "gst-plugins-good:jpeg",
++    "level": "gst-plugins-good:level",
+     "matroska": "gst-plugins-good:matroska",
+     "mulaw": "gst-plugins-good:law",
+     "osxaudio": "gst-plugins-good:osxaudio",
+@@ -94,6 +96,7 @@ PLUGIN_OPTIONS = {
+     "rtsp": "gst-plugins-good:rtsp",
+     "udp": "gst-plugins-good:udp",
+     "vpx": "gst-plugins-good:vpx",
++    "rtspclientsink": "gst-rtsp-server:rtspclientsink",
+     "applemedia": "gst-plugins-bad:applemedia",
+     "d3d": "gst-plugins-bad:d3dvideosink",
+     "d3d11": "gst-plugins-bad:d3d11",
