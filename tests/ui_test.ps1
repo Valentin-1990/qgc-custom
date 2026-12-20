@@ -63,7 +63,24 @@ if ($env:OLD_SETTINGS -eq 'true') {
     $video += "`r`nvideoSource=RTSP Video Stream`r`nrtspUrl=rtspt://user:secret@127.0.0.1:8554/front"
 }
 if ($text -match '\[Video\]') { $text = $text -replace '\[Video\]', "[Video]`r`n$video" } else { $text += "`r`n[Video]`r`n$video`r`n" }
+$buttons = '[{"label":"Lights","color":"#2e7d32","channel":9,"onValue":1900,"offValue":1100,"momentary":false},{"label":"Horn","color":"#ef6c00","channel":10,"onValue":1900,"offValue":1100,"momentary":true},{"label":"Lights low","color":"#fdd835","channel":9,"onValue":1500,"offValue":1100,"momentary":false}]'
+$text += "`r`n[RcButtonList]`r`nbuttons=`"" + $buttons.Replace('"','\"') + "`"`r`ncolumns=3`r`n"
 [IO.File]::WriteAllText($ini, $text)
+
+# A simulated ArduPilot rover, and a second link to it that logs what its channels are.
+New-Item -ItemType Directory -Force sitl | Out-Null
+$base = 'https://firmware.ardupilot.org/Tools/MissionPlanner/sitl'
+$page = (Invoke-WebRequest "$base/" -UseBasicParsing).Content
+$files = [regex]::Matches($page, 'href="([^"/?]+\.(dll|elf|exe))"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+Write-Host "sitl files: $files"
+$files | Where-Object { $_ -match '\.dll$|Rover' } | ForEach-Object { Invoke-WebRequest "$base/$_" -OutFile "sitl\$_" }
+$rover = Get-ChildItem sitl -Filter *Rover* | Select-Object -First 1
+Copy-Item $rover.FullName sitl\rover.exe
+Invoke-WebRequest https://raw.githubusercontent.com/ArduPilot/ardupilot/master/Tools/autotest/default_params/rover.parm -OutFile sitl\rover.parm
+Start-Process "$PWD\sitl\rover.exe" '-M rover --home 50.45,30.52,100,0 --defaults rover.parm --serial0 udpclient:127.0.0.1:14550 -I0' -WorkingDirectory "$PWD\sitl" -RedirectStandardOutput sitl.log -RedirectStandardError sitl-err.log -WindowStyle Hidden
+Start-Sleep 5
+pip install -q pymavlink
+Start-Process python "$PWD\tests\rc_log.py" -RedirectStandardOutput rc.log -RedirectStandardError rc-err.log -WindowStyle Hidden
 
 $p = Start-Process $exe -ArgumentList '--logging:Video.VideoManager,Video.GStreamer,Video.VideoCameraList,Video.RtmpRestreamer,Video.VideoStreamController' -PassThru -RedirectStandardError err.log -RedirectStandardOutput qgc.log
 Start-Sleep 25
@@ -72,6 +89,7 @@ Start-Sleep 3
 Shot '1-start'
 . .\steps.ps1
 Write-Host '--- server'; Get-Content server.log -Tail 40
+Write-Host '--- rc'; Get-Content rc.log, rc-err.log, sitl.log, sitl-err.log -ErrorAction SilentlyContinue | Select-Object -First 80
 Write-Host '--- qgc'; Get-Content qgc.log, err.log -ErrorAction SilentlyContinue | Select-Object -First 170
 Write-Host "--- ini"; (Get-Content $ini | Select-String 'geometry|streamUrl|rtspUrl|videoSource').Line
 Write-Host "alive: $(-not $p.HasExited)"

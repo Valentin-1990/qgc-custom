@@ -29,6 +29,244 @@ index 6dd6e82..3fb86cb 100644
          "rtp",
          "rtpmanager",
          "rtsp",
+diff --git a/src/AppSettings/CMakeLists.txt b/src/AppSettings/CMakeLists.txt
+index d5a0827..49e40e5 100644
+--- a/src/AppSettings/CMakeLists.txt
++++ b/src/AppSettings/CMakeLists.txt
+@@ -74,6 +74,7 @@ qt_add_qml_module(
+         BluetoothSettings.qml
+         DebugWindow.qml
+         HelpSettings.qml
++        RcButtonSettings.qml
+         LinkConfigurationManager.qml
+         LogReplaySettings.qml
+         MapProviderSettings.qml
+diff --git a/src/AppSettings/RcButtonSettings.qml b/src/AppSettings/RcButtonSettings.qml
+new file mode 100644
+index 0000000..edb5324
+--- /dev/null
++++ b/src/AppSettings/RcButtonSettings.qml
+@@ -0,0 +1,204 @@
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Layouts
++
++import QGroundControl
++import QGroundControl.Controls
++
++// The Fly View's RC channel buttons, as many as the user adds.
++SettingsPage {
++    id: root
++    objectName: "settingsPage_RcButtons"
++
++    readonly property var _colors: ["#2e7d32", "#00c853", "#00838f", "#1565c0", "#6a1b9a", "#c62828", "#ef6c00", "#fdd835", "#eeeeee", "#616161"]
++
++    QGCPalette { id: qgcPal }
++
++    component NumberField: RowLayout {
++        id: numberField
++
++        property string label
++        property int value
++        property int from
++        property int to
++
++        signal edited(int value)
++
++        spacing: ScreenTools.defaultFontPixelWidth
++
++        QGCLabel { text: numberField.label }
++
++        QGCTextField {
++            id:                     input
++            Layout.preferredWidth:  ScreenTools.defaultFontPixelWidth * 9
++            text:                   numberField.value
++            inputMethodHints:       Qt.ImhDigitsOnly
++            validator:              IntValidator { bottom: 0; top: 9999 }
++
++            onEditingFinished: {
++                const number = parseInt(input.text)
++                if (!isNaN(number)) {
++                    numberField.edited(Math.max(numberField.from, Math.min(number, numberField.to)))
++                }
++                input.text = Qt.binding(() => numberField.value)
++            }
++        }
++    }
++
++    QGCLabel {
++        Layout.fillWidth:   true
++        wrapMode:           Text.Wrap
++        text:               qsTr("A button holds its RC channel at the ON value while it is on. OFF sends the OFF value for two seconds, then gives the channel back to the transmitter. Use channels that nothing else controls.")
++    }
++
++    QGCLabel {
++        Layout.fillWidth:   true
++        wrapMode:           Text.Wrap
++        color:              qgcPal.colorOrange
++        text:               qsTr("If the link is lost while a button is on, what it switched on may stay on. While a button is on, the vehicle may also not notice that the transmitter is lost. Test both with the wheels or propellers clear.")
++    }
++
++    Repeater {
++        model: RcButtonList.buttons
++
++        QGCGroupBox {
++            id: buttonBox
++
++            required property var object
++            required property int index
++            readonly property RcButton rcButton: buttonBox.object as RcButton
++
++            Layout.fillWidth:   true
++            heading:            buttonBox.rcButton ? qsTr("%1 - channel %2").arg(buttonBox.rcButton.label).arg(buttonBox.rcButton.channel) : ""
++
++            RowLayout {
++                Layout.fillWidth:   true
++                spacing:            ScreenTools.defaultFontPixelWidth
++
++                QGCLabel {
++                    Layout.preferredWidth:  ScreenTools.defaultFontPixelWidth * 10
++                    text:                   qsTr("Label")
++                }
++
++                QGCTextField {
++                    Layout.fillWidth:   true
++                    text:               buttonBox.rcButton ? buttonBox.rcButton.label : ""
++                    maximumLength:      24
++                    onEditingFinished:  buttonBox.rcButton.label = text
++                }
++            }
++
++            RowLayout {
++                Layout.fillWidth:   true
++                spacing:            ScreenTools.defaultFontPixelWidth
++
++                QGCLabel {
++                    Layout.preferredWidth:  ScreenTools.defaultFontPixelWidth * 10
++                    text:                   qsTr("Color")
++                }
++
++                Repeater {
++                    model: root._colors
++
++                    Rectangle {
++                        id: swatch
++
++                        required property string modelData
++
++                        Layout.preferredWidth:  ScreenTools.defaultFontPixelHeight * 1.6
++                        Layout.preferredHeight: Layout.preferredWidth
++                        radius:                 ScreenTools.defaultBorderRadius
++                        color:                  swatch.modelData
++                        border.width:           buttonBox.rcButton && buttonBox.rcButton.color === swatch.modelData ? 3 : 1
++                        border.color:           buttonBox.rcButton && buttonBox.rcButton.color === swatch.modelData ? qgcPal.textPrimary : qgcPal.borderSubtle
++
++                        MouseArea {
++                            anchors.fill:   parent
++                            onClicked:      buttonBox.rcButton.color = swatch.modelData
++                        }
++                    }
++                }
++            }
++
++            LabelledComboBox {
++                id: channelCombo
++
++                readonly property int _first: RcButtonList.minChannel
++
++                Layout.fillWidth:   true
++                label:              qsTr("RC channel")
++                model:              Array.from({ length: RcButtonList.maxChannel - RcButtonList.minChannel + 1 }, (_, i) => (i + RcButtonList.minChannel).toString())
++                currentIndex:       buttonBox.rcButton ? buttonBox.rcButton.channel - channelCombo._first : 0
++                onActivated:        (index) => { buttonBox.rcButton.channel = index + channelCombo._first }
++            }
++
++            LabelledComboBox {
++                Layout.fillWidth:   true
++                label:              qsTr("Works as")
++                model:              [qsTr("Switch: press on, press off"), qsTr("Push button: on while pressed")]
++                currentIndex:       buttonBox.rcButton && buttonBox.rcButton.momentary ? 1 : 0
++                onActivated:        (index) => { buttonBox.rcButton.momentary = (index === 1) }
++            }
++
++            RowLayout {
++                Layout.fillWidth:   true
++                spacing:            ScreenTools.defaultFontPixelWidth * 3
++
++                NumberField {
++                    label:      qsTr("ON value")
++                    value:      buttonBox.rcButton ? buttonBox.rcButton.onValue : 0
++                    from:       RcButtonList.minValue
++                    to:         RcButtonList.maxValue
++                    onEdited:   (value) => { buttonBox.rcButton.onValue = value }
++                }
++
++                NumberField {
++                    label:      qsTr("OFF value")
++                    value:      buttonBox.rcButton ? buttonBox.rcButton.offValue : 0
++                    from:       RcButtonList.minValue
++                    to:         RcButtonList.maxValue
++                    onEdited:   (value) => { buttonBox.rcButton.offValue = value }
++                }
++            }
++
++            RowLayout {
++                Layout.fillWidth:   true
++                spacing:            ScreenTools.defaultFontPixelWidth
++
++                QGCButton {
++                    text:       qsTr("Up")
++                    enabled:    buttonBox.index > 0
++                    onClicked:  RcButtonList.moveButton(buttonBox.rcButton, -1)
++                }
++
++                QGCButton {
++                    text:       qsTr("Down")
++                    enabled:    buttonBox.index < RcButtonList.buttons.count - 1
++                    onClicked:  RcButtonList.moveButton(buttonBox.rcButton, 1)
++                }
++
++                Item { Layout.fillWidth: true }
++
++                QGCDelayButton {
++                    text:           qsTr("Hold to remove")
++                    onActivated:    RcButtonList.removeButton(buttonBox.rcButton)
++                }
++            }
++        }
++    }
++
++    QGCButton {
++        Layout.fillWidth:   true
++        text:               qsTr("+ Add button")
++        onClicked:          RcButtonList.addButton()
++    }
++
++    NumberField {
++        label:      qsTr("Buttons in a row")
++        value:      RcButtonList.columns
++        from:       1
++        to:         10
++        onEdited:   (value) => { RcButtonList.columns = value }
++    }
++}
+diff --git a/src/AppSettings/pages/SettingsPages.json b/src/AppSettings/pages/SettingsPages.json
+index e1b9abe..6822a89 100644
+--- a/src/AppSettings/pages/SettingsPages.json
++++ b/src/AppSettings/pages/SettingsPages.json
+@@ -14,6 +14,11 @@
+             "icon": "qrc:/qmlimages/PaperPlane.svg",
+             "pageDefinition": "FlyView.SettingsUI.json"
+         },
++        {
++            "name": "RC Buttons",
++            "qml": "RcButtonSettings.qml",
++            "icon": "qrc:/InstrumentValueIcons/radio.svg"
++        },
+         {
+             "name": "Plan View",
+             "qml": "PlanViewSettings.qml",
 diff --git a/src/AppSettings/pages/Video.SettingsUI.json b/src/AppSettings/pages/Video.SettingsUI.json
 index dfab352..31a8049 100644
 --- a/src/AppSettings/pages/Video.SettingsUI.json
@@ -45,8 +283,20 @@ index dfab352..31a8049 100644
          {
              "heading": "Video Source",
              "keywords": ["video source", "camera", "stream", "usb camera", "resolution", "frame rate", "camera format", "white balance", "zoom", "exposure", "focus", "tile"],
+diff --git a/src/FlyView/CMakeLists.txt b/src/FlyView/CMakeLists.txt
+index 42e4d56..04b27e7 100644
+--- a/src/FlyView/CMakeLists.txt
++++ b/src/FlyView/CMakeLists.txt
+@@ -62,6 +62,7 @@ qt_add_qml_module(
+         PreVehicleChecks.qml
+         ProximityRadarValues.qml
+         ProximityRadarVideoView.qml
++        RcButtonPanel.qml
+         RoverChecklist.qml
+         SubChecklist.qml
+         TelemetryValuesBar.qml
 diff --git a/src/FlyView/FlyView.qml b/src/FlyView/FlyView.qml
-index a51f4af..29b56c8 100644
+index a51f4af..e853432 100644
 --- a/src/FlyView/FlyView.qml
 +++ b/src/FlyView/FlyView.qml
 @@ -5,6 +5,7 @@ import QGroundControl
@@ -115,7 +365,7 @@ index a51f4af..29b56c8 100644
                                           (_mapControl && _mapControl.pipState.state === _mapControl.pipState.pipState))
              z:                      QGroundControl.zOrderWidgets
          }
-@@ -123,6 +155,13 @@ Item {
+@@ -123,6 +155,17 @@ Item {
              visible:            !QGroundControl.videoManager.fullScreen
          }
  
@@ -126,9 +376,226 @@ index a51f4af..29b56c8 100644
 +            expandedHost:       cameraFullView
 +        }
 +
++        RcButtonPanel {
++            z: QGroundControl.zOrderWidgets + 2
++        }
++
          // Development tool for visualizing the occluders, show if needed
          FlyViewOccluderViewer {
              id:                     occluderViewer
+diff --git a/src/FlyView/RcButtonPanel.qml b/src/FlyView/RcButtonPanel.qml
+new file mode 100644
+index 0000000..0848c92
+--- /dev/null
++++ b/src/FlyView/RcButtonPanel.qml
+@@ -0,0 +1,207 @@
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Controls
++
++import QGroundControl
++import QGroundControl.Controls
++
++// The user's RC channel buttons over the Fly View. Dragged by its grip, so that a press beside a button doesn't move it.
++Rectangle {
++    id: root
++
++    readonly property real _margin: ScreenTools.defaultFontPixelWidth * 0.75
++    readonly property string _settingsKey: "RcButtonPanel"
++    property bool _expanded: QGroundControl.loadBoolGlobalSetting(root._settingsKey + "Expanded", true)
++    property real _placeX: parseFloat(QGroundControl.loadGlobalSetting(root._settingsKey + "X", "0.3"))
++    property real _placeY: parseFloat(QGroundControl.loadGlobalSetting(root._settingsKey + "Y", "0.8"))
++
++    function _textColorOn(background) {
++        return (0.299 * background.r) + (0.587 * background.g) + (0.114 * background.b) > 0.6 ? "black" : "white"
++    }
++
++    x:              Math.max(0, Math.min(parent.width * root._placeX, parent.width - width))
++    y:              Math.max(0, Math.min(parent.height * root._placeY, parent.height - height))
++    width:          content.width + (root._margin * 2)
++    height:         content.height + (root._margin * 2)
++    radius:         ScreenTools.defaultBorderRadius
++    color:          Qt.rgba(qgcPal.window.r, qgcPal.window.g, qgcPal.window.b, 0.75)
++    visible:        RcButtonList.buttons.count > 0
++
++    QGCPalette { id: qgcPal }
++
++    Row {
++        id:         content
++        x:          root._margin
++        y:          root._margin
++        spacing:    root._margin
++
++        Column {
++            spacing: root._margin
++
++            Rectangle {
++                width:      ScreenTools.minTouchPixels * 0.6
++                height:     ScreenTools.minTouchPixels * 0.6
++                radius:     ScreenTools.defaultBorderRadius
++                color:      qgcPal.button
++
++                Grid {
++                    anchors.centerIn:   parent
++                    columns:            2
++                    spacing:            4
++
++                    Repeater {
++                        model: 6
++
++                        Rectangle {
++                            width:  4
++                            height: 4
++                            radius: 2
++                            color:  qgcPal.buttonText
++                        }
++                    }
++                }
++
++                MouseArea {
++                    anchors.fill:       parent
++                    preventStealing:    true
++                    cursorShape:        Qt.SizeAllCursor
++
++                    property point _start
++                    property point _from
++
++                    onPressed: (mouse) => {
++                        _start = mapToItem(root.parent, mouse.x, mouse.y)
++                        _from = Qt.point(root.x, root.y)
++                    }
++                    onPositionChanged: (mouse) => {
++                        const now = mapToItem(root.parent, mouse.x, mouse.y)
++                        root._placeX = Math.max(0, Math.min(_from.x + now.x - _start.x, root.parent.width - root.width)) / root.parent.width
++                        root._placeY = Math.max(0, Math.min(_from.y + now.y - _start.y, root.parent.height - root.height)) / root.parent.height
++                    }
++                    onReleased: {
++                        QGroundControl.saveGlobalSetting(root._settingsKey + "X", root._placeX.toString())
++                        QGroundControl.saveGlobalSetting(root._settingsKey + "Y", root._placeY.toString())
++                    }
++                }
++            }
++
++            QGCButton {
++                width:          ScreenTools.minTouchPixels * 0.6
++                leftPadding:    0
++                rightPadding:   0
++                small:          true
++                text:           root._expanded ? "–" : "+"
++                onClicked: {
++                    root._expanded = !root._expanded
++                    QGroundControl.saveBoolGlobalSetting(root._settingsKey + "Expanded", root._expanded)
++                }
++            }
++        }
++
++        Grid {
++            columns:    Math.min(RcButtonList.columns, RcButtonList.buttons.count)
++            spacing:    root._margin
++            visible:    root._expanded
++
++            Repeater {
++                model: RcButtonList.buttons
++
++                // A control of its own rather than a MouseArea: it takes a touch beside another, a thumb on a joystick.
++                AbstractButton {
++                    id: channelButton
++
++                    required property var object
++                    readonly property RcButton rcButton: channelButton.object as RcButton
++                    readonly property bool on: !!channelButton.rcButton && channelButton.rcButton.active
++                    readonly property color buttonColor: channelButton.rcButton ? channelButton.rcButton.color : "gray"
++
++                    function _letGo() {
++                        if (channelButton.rcButton && channelButton.rcButton.momentary) {
++                            RcButtonList.switchButton(channelButton.rcButton, false)
++                        }
++                    }
++
++                    width:          Math.max(ScreenTools.minTouchPixels * 1.6, ScreenTools.defaultFontPixelWidth * 13)
++                    height:         Math.max(ScreenTools.minTouchPixels, ScreenTools.defaultFontPixelHeight * 3)
++                    focusPolicy:    Qt.NoFocus
++                    // One that is on can be switched off without a link too: the off goes out once the link is back.
++                    enabled:        RcButtonList.available || channelButton.on
++                    opacity:        channelButton.enabled ? 1 : 0.45
++
++                    onPressed: {
++                        if (channelButton.rcButton.momentary) {
++                            RcButtonList.switchButton(channelButton.rcButton, true)
++                        }
++                    }
++                    onReleased:         channelButton._letGo()
++                    onCanceled:         channelButton._letGo()
++                    onVisibleChanged:   {
++                        if (!channelButton.visible) {
++                            channelButton._letGo()
++                        }
++                    }
++                    onClicked: {
++                        if (!channelButton.rcButton.momentary) {
++                            RcButtonList.switchButton(channelButton.rcButton, !channelButton.rcButton.active)
++                        }
++                    }
++
++                    Connections {
++                        target: Qt.application
++
++                        function onStateChanged() {
++                            if (Qt.application.state !== Qt.ApplicationActive) {
++                                channelButton._letGo()
++                            }
++                        }
++                    }
++
++                    background: Rectangle {
++                        radius:         ScreenTools.defaultBorderRadius
++                        color:          channelButton.on ? channelButton.buttonColor : Qt.darker(channelButton.buttonColor, 3)
++                        border.width:   channelButton.on ? 3 : 2
++                        border.color:   channelButton.on ? "white" : channelButton.buttonColor
++
++                        Rectangle {
++                            anchors.fill:   parent
++                            radius:         parent.radius
++                            color:          "white"
++                            opacity:        channelButton.pressed ? 0.25 : 0
++                        }
++                    }
++
++                    contentItem: Column {
++                        QGCLabel {
++                            width:                  parent.width
++                            horizontalAlignment:    Text.AlignHCenter
++                            text:                   channelButton.rcButton ? channelButton.rcButton.label : ""
++                            textFormat:             Text.PlainText
++                            color:                  stateLabel.color
++                            elide:                  Text.ElideRight
++                            font.bold:              true
++                        }
++
++                        // ON only once the vehicle reports the channel there.
++                        QGCLabel {
++                            id:                     stateLabel
++                            width:                  parent.width
++                            horizontalAlignment:    Text.AlignHCenter
++                            font.pointSize:         ScreenTools.smallFontPointSize
++                            color:                  channelButton.on ? root._textColorOn(channelButton.buttonColor) : "white"
++                            text: {
++                                if (!channelButton.on) {
++                                    return qsTr("OFF")
++                                }
++                                if (!RcButtonList.available) {
++                                    return qsTr("NO LINK")
++                                }
++                                return channelButton.rcButton.confirmed ? qsTr("ON") : qsTr("SENT...")
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
 diff --git a/src/QmlControls/PipView.qml b/src/QmlControls/PipView.qml
 index 110d10f..2733f99 100644
 --- a/src/QmlControls/PipView.qml
@@ -145,6 +612,686 @@ index 110d10f..2733f99 100644
      function _initForItems() {
          if (!item1) {
              // Engine swap in flight: wait for the new item1
+diff --git a/src/Vehicle/CMakeLists.txt b/src/Vehicle/CMakeLists.txt
+index 7a28aa6..f6afbfd 100644
+--- a/src/Vehicle/CMakeLists.txt
++++ b/src/Vehicle/CMakeLists.txt
+@@ -24,6 +24,8 @@ target_sources(
+         MessageIntervalManager.h
+         MultiVehicleManager.cc
+         MultiVehicleManager.h
++        RcButtonList.cc
++        RcButtonList.h
+         RemoteIDManager.cc
+         RemoteIDManager.h
+         RequestMessageCoordinator.cc
+diff --git a/src/Vehicle/RcButtonList.cc b/src/Vehicle/RcButtonList.cc
+new file mode 100644
+index 0000000..248ef9a
+--- /dev/null
++++ b/src/Vehicle/RcButtonList.cc
+@@ -0,0 +1,361 @@
++#include "RcButtonList.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++#include <QtCore/QScopedValueRollback>
++#include <QtCore/QSettings>
++
++#include "MultiVehicleManager.h"
++#include "QGCLoggingCategory.h"
++#include "QmlObjectListModel.h"
++#include "Vehicle.h"
++#include "VehicleLinkManager.h"
++
++QGC_LOGGING_CATEGORY(RcButtonListLog, "Vehicle.RcButtonList")
++
++namespace {
++
++constexpr const char* kSettingsGroup = "RcButtonList";
++constexpr const char* kButtonsKey = "buttons";
++constexpr const char* kColumnsKey = "columns";
++
++/// ArduPilot drops an override after RC_OVERRIDE_TIME, three seconds unless changed.
++constexpr std::chrono::milliseconds kSendInterval{200};
++/// Two seconds of the off value, then a few releases: a lossy link must get some of each through.
++constexpr int kOffSends = 10;
++constexpr int kReleaseSends = 3;
++constexpr int kValueTolerance = 15;
++constexpr int kMaxColumns = 10;
++
++}  // namespace
++
++// ---------------------------------------------------------------------------------------------------------------------
++// RcButton
++
++RcButton::RcButton(RcButtonList* list)
++    : QObject(list)
++    , _list(list)
++{
++}
++
++void RcButton::setLabel(const QString& label)
++{
++    if (label != _label) {
++        _label = label;
++        emit labelChanged();
++        _list->_save();
++    }
++}
++
++void RcButton::setColor(const QString& color)
++{
++    if (color != _color) {
++        _color = color;
++        emit colorChanged();
++        _list->_save();
++    }
++}
++
++void RcButton::setChannel(int channel)
++{
++    const int bounded = std::clamp(channel, RcButtonList::kMinChannel, RcButtonList::kMaxChannel);
++    if (bounded != _channel) {
++        // The channel it leaves must not stay on.
++        _list->switchButton(this, false);
++        _channel = bounded;
++        emit channelChanged();
++        _list->_save();
++    }
++}
++
++void RcButton::setOnValue(int value)
++{
++    const int bounded = std::clamp(value, RcButtonList::kMinValue, RcButtonList::kMaxValue);
++    if (bounded != _onValue) {
++        _list->switchButton(this, false);
++        _onValue = bounded;
++        emit onValueChanged();
++        _list->_save();
++    }
++}
++
++void RcButton::setOffValue(int value)
++{
++    const int bounded = std::clamp(value, RcButtonList::kMinValue, RcButtonList::kMaxValue);
++    if (bounded != _offValue) {
++        _list->switchButton(this, false);
++        _offValue = bounded;
++        emit offValueChanged();
++        _list->_save();
++    }
++}
++
++void RcButton::setMomentary(bool momentary)
++{
++    if (momentary != _momentary) {
++        _list->switchButton(this, false);
++        _momentary = momentary;
++        emit momentaryChanged();
++        _list->_save();
++    }
++}
++
++void RcButton::_setActive(bool active)
++{
++    if (active != _active) {
++        _active = active;
++        emit activeChanged();
++    }
++    _setConfirmed(false);
++}
++
++void RcButton::_setConfirmed(bool confirmed)
++{
++    if (confirmed != _confirmed) {
++        _confirmed = confirmed;
++        emit confirmedChanged();
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// RcButtonList
++
++RcButtonList::RcButtonList(QObject* parent)
++    : QObject(parent)
++    , _buttons(new QmlObjectListModel(this))
++{
++    _sendTimer.setInterval(kSendInterval);
++    (void) connect(&_sendTimer, &QTimer::timeout, this, &RcButtonList::_send);
++    _load();
++
++    MultiVehicleManager* const manager = MultiVehicleManager::instance();
++    (void) connect(manager, &MultiVehicleManager::activeVehicleChanged, this, &RcButtonList::_setVehicle);
++    _setVehicle(manager->activeVehicle());
++}
++
++RcButtonList::~RcButtonList() = default;
++
++QList<RcButton*> RcButtonList::_list() const
++{
++    QList<RcButton*> buttons;
++    for (int i = 0; i < _buttons->count(); ++i) {
++        buttons.append(_buttons->value<RcButton*>(i));
++    }
++    return buttons;
++}
++
++void RcButtonList::_setVehicle(Vehicle* vehicle)
++{
++    if (vehicle == _vehicle) {
++        return;
++    }
++    if (_vehicle) {
++        // The vehicle left behind gets the off values at once; its overrides then run out by themselves.
++        for (Channel& channel : _channels) {
++            if (channel.state == Channel::State::On) {
++                channel = {Channel::State::Off, channel.value, kOffSends};
++            }
++        }
++        for (RcButton* const button : _list()) {
++            if (button->active()) {
++                _channels[button->channel()].value = button->offValue();
++            }
++        }
++        for (int i = 0; i < kReleaseSends; ++i) {
++            _send();
++        }
++        _vehicle->setHeldRcOverrideChannels(0);
++        (void) disconnect(_vehicle, nullptr, this, nullptr);
++        (void) disconnect(_vehicle->vehicleLinkManager(), nullptr, this, nullptr);
++    }
++    _channels.fill({});
++    _sendTimer.stop();
++    for (RcButton* const button : _list()) {
++        button->_setActive(false);
++    }
++
++    _vehicle = vehicle;
++    if (_vehicle) {
++        (void) connect(_vehicle, &Vehicle::rcChannelsRawChanged, this, &RcButtonList::_onRcChannels);
++        (void) connect(_vehicle->vehicleLinkManager(), &VehicleLinkManager::communicationLostChanged, this, &RcButtonList::_updateAvailable);
++    }
++    _updateAvailable();
++}
++
++void RcButtonList::_updateAvailable()
++{
++    const bool available = _vehicle && !_vehicle->vehicleLinkManager()->communicationLost();
++    if (available != _available) {
++        _available = available;
++        emit availableChanged();
++    }
++    if (!available) {
++        for (RcButton* const button : _list()) {
++            button->_setConfirmed(false);
++        }
++    }
++}
++
++void RcButtonList::switchButton(RcButton* button, bool on)
++{
++    if (!button || (on == button->active()) || (on && !_available)) {
++        return;
++    }
++    if (on) {
++        for (RcButton* const other : _list()) {
++            if ((other != button) && (other->channel() == button->channel())) {
++                other->_setActive(false);
++            }
++        }
++    }
++    button->_setActive(on);
++    qCDebug(RcButtonListLog) << "channel" << button->channel() << (on ? "on" : "off") << (on ? button->onValue() : button->offValue());
++    _channels[button->channel()] = on ? Channel{Channel::State::On, button->onValue(), 0} : Channel{Channel::State::Off, button->offValue(), kOffSends};
++    _send();
++    if (!_sendTimer.isActive()) {
++        _sendTimer.start();
++    }
++}
++
++void RcButtonList::_send()
++{
++    if (!_vehicle) {
++        _sendTimer.stop();
++        return;
++    }
++    // What is sent while the vehicle doesn't hear us doesn't count: an off must arrive.
++    const bool counts = !_vehicle->vehicleLinkManager()->communicationLost();
++
++    std::array<uint16_t, Vehicle::kRcOverrideChannelCount> values;
++    uint32_t held = 0;
++    bool idle = true;
++    for (int i = 0; i < Vehicle::kRcOverrideChannelCount; ++i) {
++        values[i] = Vehicle::kRcOverrideIgnore;
++    }
++    for (int number = kMinChannel; number <= kMaxChannel; ++number) {
++        Channel& channel = _channels[number];
++        if (channel.state == Channel::State::Idle) {
++            continue;
++        }
++        idle = false;
++        held |= 1U << (number - 1);
++        values[number - 1] = (channel.state == Channel::State::Release) ? Vehicle::rcOverrideRelease(number) : static_cast<uint16_t>(channel.value);
++        if ((channel.state != Channel::State::On) && counts && (--channel.remaining <= 0)) {
++            channel = (channel.state == Channel::State::Off) ? Channel{Channel::State::Release, 0, kReleaseSends} : Channel{};
++        }
++    }
++    _vehicle->setHeldRcOverrideChannels(held);
++    if (idle) {
++        _sendTimer.stop();
++        return;
++    }
++    _vehicle->sendRcChannelsOverride(values);
++}
++
++void RcButtonList::_onRcChannels(const QVector<int>& values)
++{
++    for (RcButton* const button : _list()) {
++        const int index = button->channel() - 1;
++        button->_setConfirmed(button->active() && (index < values.size()) && (std::abs(values[index] - button->onValue()) <= kValueTolerance));
++    }
++}
++
++void RcButtonList::addButton()
++{
++    static constexpr std::array kColors = {"#2e7d32", "#1565c0", "#ef6c00", "#c62828", "#6a1b9a", "#00838f"};
++    auto* const button = new RcButton(this);
++    const QList<RcButton*> buttons = _list();
++    // The first channel no other button has, from 7 on: 5, 6 and 8 are often the flight mode's.
++    for (const int channel : {7, 9, 10, 11, 12, 13, 14, 15, 16}) {
++        if (std::ranges::none_of(buttons, [channel](const RcButton* other) { return other->channel() == channel; })) {
++            button->_channel = channel;
++            break;
++        }
++    }
++    button->_label = tr("Button %1").arg(buttons.size() + 1);
++    button->_color = QString::fromLatin1(kColors[buttons.size() % kColors.size()]);
++    _buttons->append(button);
++    _save();
++}
++
++void RcButtonList::removeButton(RcButton* button)
++{
++    if (!button || !_buttons->contains(button)) {
++        return;
++    }
++    switchButton(button, false);
++    (void) _buttons->removeOne(button);
++    _save();
++    // Once QML has let go of it.
++    button->deleteLater();
++}
++
++void RcButtonList::moveButton(RcButton* button, int offset)
++{
++    const int from = button ? _buttons->indexOf(button) : -1;
++    const int to = from + offset;
++    if ((from < 0) || (to < 0) || (to >= _buttons->count()) || (from == to)) {
++        return;
++    }
++    (void) _buttons->removeAt(from);
++    _buttons->insert(to, button);
++    _save();
++}
++
++void RcButtonList::setColumns(int columns)
++{
++    const int bounded = std::clamp(columns, 1, kMaxColumns);
++    if (bounded != _columns) {
++        _columns = bounded;
++        emit columnsChanged();
++        _save();
++    }
++}
++
++void RcButtonList::_load()
++{
++    const QScopedValueRollback<bool> loading(_loading, true);
++
++    QSettings settings;
++    settings.beginGroup(QLatin1StringView(kSettingsGroup));
++    setColumns(settings.value(QLatin1StringView(kColumnsKey), _columns).toInt());
++    const QJsonArray buttons = QJsonDocument::fromJson(settings.value(QLatin1StringView(kButtonsKey)).toString().toUtf8()).array();
++    for (const QJsonValue& value : buttons) {
++        const QJsonObject json = value.toObject();
++        auto* const button = new RcButton(this);
++        button->setLabel(json[QLatin1StringView("label")].toString());
++        button->setColor(json[QLatin1StringView("color")].toString());
++        button->setChannel(json[QLatin1StringView("channel")].toInt(button->channel()));
++        button->setOnValue(json[QLatin1StringView("onValue")].toInt(button->onValue()));
++        button->setOffValue(json[QLatin1StringView("offValue")].toInt(button->offValue()));
++        button->setMomentary(json[QLatin1StringView("momentary")].toBool());
++        _buttons->append(button);
++    }
++}
++
++void RcButtonList::_save() const
++{
++    if (_loading) {
++        return;
++    }
++    QJsonArray buttons;
++    for (const RcButton* const button : _list()) {
++        buttons.append(QJsonObject{
++            {QStringLiteral("label"), button->label()},
++            {QStringLiteral("color"), button->color()},
++            {QStringLiteral("channel"), button->channel()},
++            {QStringLiteral("onValue"), button->onValue()},
++            {QStringLiteral("offValue"), button->offValue()},
++            {QStringLiteral("momentary"), button->momentary()},
++        });
++    }
++    QSettings settings;
++    settings.beginGroup(QLatin1StringView(kSettingsGroup));
++    settings.setValue(QLatin1StringView(kButtonsKey), QString::fromUtf8(QJsonDocument(buttons).toJson(QJsonDocument::Compact)));
++    settings.setValue(QLatin1StringView(kColumnsKey), _columns);
++}
+diff --git a/src/Vehicle/RcButtonList.h b/src/Vehicle/RcButtonList.h
+new file mode 100644
+index 0000000..2aabee7
+--- /dev/null
++++ b/src/Vehicle/RcButtonList.h
+@@ -0,0 +1,189 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++
++#include <QtCore/QObject>
++#include <QtCore/QPointer>
++#include <QtCore/QString>
++#include <QtCore/QTimer>
++#include <QtCore/QVector>
++#include <QtQmlIntegration/QtQmlIntegration>
++
++class QmlObjectListModel;
++class RcButtonList;
++class Vehicle;
++
++/// A button of RcButtonList: how it looks, and what it does to its RC channel.
++class RcButton : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_UNCREATABLE("")
++
++    // clang-format off
++    Q_PROPERTY(QString label     READ label     WRITE setLabel     NOTIFY labelChanged     FINAL)
++    Q_PROPERTY(QString color     READ color     WRITE setColor     NOTIFY colorChanged     FINAL)
++    Q_PROPERTY(int     channel   READ channel   WRITE setChannel   NOTIFY channelChanged   FINAL)
++    Q_PROPERTY(int     onValue   READ onValue   WRITE setOnValue   NOTIFY onValueChanged   FINAL)
++    Q_PROPERTY(int     offValue  READ offValue  WRITE setOffValue  NOTIFY offValueChanged  FINAL)
++    /// On only while it is pressed.
++    Q_PROPERTY(bool    momentary READ momentary WRITE setMomentary NOTIFY momentaryChanged FINAL)
++    /// Switched on by the user.
++    Q_PROPERTY(bool    active    READ active                       NOTIFY activeChanged    FINAL)
++    /// The vehicle reports the channel at the button's on value.
++    Q_PROPERTY(bool    confirmed READ confirmed                    NOTIFY confirmedChanged FINAL)
++    // clang-format on
++
++    friend class RcButtonList;
++
++public:
++    explicit RcButton(RcButtonList* list);
++
++    QString label() const { return _label; }
++
++    QString color() const { return _color; }
++
++    int channel() const { return _channel; }
++
++    int onValue() const { return _onValue; }
++
++    int offValue() const { return _offValue; }
++
++    bool momentary() const { return _momentary; }
++
++    bool active() const { return _active; }
++
++    bool confirmed() const { return _confirmed; }
++
++    void setLabel(const QString& label);
++    void setColor(const QString& color);
++    void setChannel(int channel);
++    void setOnValue(int value);
++    void setOffValue(int value);
++    void setMomentary(bool momentary);
++
++signals:
++    void labelChanged();
++    void colorChanged();
++    void channelChanged();
++    void onValueChanged();
++    void offValueChanged();
++    void momentaryChanged();
++    void activeChanged();
++    void confirmedChanged();
++
++private:
++    void _setActive(bool active);
++    void _setConfirmed(bool confirmed);
++
++    RcButtonList* const _list;
++    QString _label;
++    QString _color;
++    int _channel = 7;
++    int _onValue = 2000;
++    int _offValue = 1000;
++    bool _momentary = false;
++    bool _active = false;
++    bool _confirmed = false;
++};
++
++/// The user's on-screen buttons, each of which sets an RC channel of the active vehicle with RC_CHANNELS_OVERRIDE.
++///
++/// A vehicle drops an override that isn't repeated, so a channel's value is sent again and again while its button is
++/// on. Off sends the off value for a while, so that the vehicle acts on it, and then gives the channel back. Nothing is
++/// sent otherwise: ArduPilot takes any override for a working RC link, which can hide the loss of the real one.
++///
++/// Every button starts off, with the application and with each vehicle.
++class RcButtonList : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_SINGLETON
++    Q_MOC_INCLUDE("QmlObjectListModel.h")
++
++    // clang-format off
++    Q_PROPERTY(QmlObjectListModel* buttons READ buttons CONSTANT FINAL)
++
++    Q_PROPERTY(int  columns    READ columns    WRITE setColumns NOTIFY columnsChanged   FINAL)
++    /// There is a vehicle to send to, and it is heard.
++    Q_PROPERTY(bool available  READ available                   NOTIFY availableChanged FINAL)
++    Q_PROPERTY(int  minChannel READ minChannel CONSTANT FINAL)
++    Q_PROPERTY(int  maxChannel READ maxChannel CONSTANT FINAL)
++    Q_PROPERTY(int  minValue   READ minValue CONSTANT FINAL)
++    Q_PROPERTY(int  maxValue   READ maxValue CONSTANT FINAL)
++    // clang-format on
++
++public:
++    /// The first four channels steer the vehicle.
++    static constexpr int kMinChannel = 5;
++    static constexpr int kMaxChannel = 16;
++    static constexpr int kMinValue = 900;
++    static constexpr int kMaxValue = 2100;
++
++    explicit RcButtonList(QObject* parent = nullptr);
++    ~RcButtonList() override;
++
++    Q_INVOKABLE void addButton();
++    Q_INVOKABLE void removeButton(RcButton* button);
++    /// Moves @p button by @p offset places.
++    Q_INVOKABLE void moveButton(RcButton* button, int offset);
++    /// Switches @p button. On switches off the other buttons of its channel.
++    Q_INVOKABLE void switchButton(RcButton* button, bool on);
++
++    QmlObjectListModel* buttons() const { return _buttons; }
++
++    int columns() const { return _columns; }
++
++    bool available() const { return _available; }
++
++    static int minChannel() { return kMinChannel; }
++
++    static int maxChannel() { return kMaxChannel; }
++
++    static int minValue() { return kMinValue; }
++
++    static int maxValue() { return kMaxValue; }
++
++    void setColumns(int columns);
++
++signals:
++    void columnsChanged();
++    void availableChanged();
++
++private:
++    friend class RcButton;
++
++    /// What is being sent for a channel.
++    struct Channel
++    {
++        enum class State : uint8_t
++        {
++            Idle,
++            On,
++            Off,
++            Release,
++        };
++
++        State state = State::Idle;
++        int value = 0;
++        /// Sends left before the next state.
++        int remaining = 0;
++    };
++
++    QList<RcButton*> _list() const;
++    void _setVehicle(Vehicle* vehicle);
++    void _updateAvailable();
++    void _send();
++    void _onRcChannels(const QVector<int>& values);
++    void _load();
++    void _save() const;
++
++    QmlObjectListModel* const _buttons;
++    QTimer _sendTimer;
++    QPointer<Vehicle> _vehicle;
++    std::array<Channel, kMaxChannel + 1> _channels;  ///< By channel number.
++    int _columns = 4;
++    bool _available = false;
++    bool _loading = false;
++};
+diff --git a/src/Vehicle/Vehicle.cc b/src/Vehicle/Vehicle.cc
+index cb8cf87..22d4061 100644
+--- a/src/Vehicle/Vehicle.cc
++++ b/src/Vehicle/Vehicle.cc
+@@ -3094,6 +3094,9 @@ void Vehicle::sendJoystickAuxRcOverrideThreadSafe(const std::array<uint16_t, kAu
+         return;
+     }
+ 
++    const uint32_t heldChannels = _heldRcOverrideChannels;
++    const auto releaseValue = [heldChannels](int number) -> uint16_t { return ((heldChannels >> (number - 1)) & 1U) ? kRcOverrideIgnore : rcOverrideRelease(number); };
++
+     bool anyEnabledChannel = false;
+     for (bool enabled : channelEnabled) {
+         if (enabled) {
+@@ -3117,12 +3120,12 @@ void Vehicle::sendJoystickAuxRcOverrideThreadSafe(const std::array<uint16_t, kAu
+             UINT16_MAX,                             // chan2: ignore
+             UINT16_MAX,                             // chan3: ignore
+             UINT16_MAX,                             // chan4: ignore
+-            0,                                      // chan5: release (MAVLink standard: 0 = release override)
+-            0,                                      // chan6: release
+-            0,                                      // chan7: release
+-            0,                                      // chan8: release
+-            static_cast<uint16_t>(UINT16_MAX - 1),  // chan9: release (extension field: UINT16_MAX-1 = release)
+-            static_cast<uint16_t>(UINT16_MAX - 1),  // chan10: release
++            releaseValue(5),                        // chan5: release (MAVLink standard: 0 = release override)
++            releaseValue(6),                        // chan6: release
++            releaseValue(7),                        // chan7: release
++            releaseValue(8),                        // chan8: release
++            releaseValue(9),                        // chan9: release (extension field: UINT16_MAX-1 = release)
++            releaseValue(10),                       // chan10: release
+             0,                                      // chan11–18: not used
+             0, 0, 0, 0, 0, 0, 0);
+         sendMessageOnLinkThreadSafe(sharedLink.get(), releaseMessage);
+@@ -3137,18 +3140,32 @@ void Vehicle::sendJoystickAuxRcOverrideThreadSafe(const std::array<uint16_t, kAu
+         UINT16_MAX,                                                                    // chan2: ignore
+         UINT16_MAX,                                                                    // chan3: ignore
+         UINT16_MAX,                                                                    // chan4: ignore
+-        channelEnabled[0] ? channelValues[0] : static_cast<uint16_t>(0),               // chan5: value or release
+-        channelEnabled[1] ? channelValues[1] : static_cast<uint16_t>(0),               // chan6: value or release
+-        channelEnabled[2] ? channelValues[2] : static_cast<uint16_t>(0),               // chan7: value or release
+-        channelEnabled[3] ? channelValues[3] : static_cast<uint16_t>(0),               // chan8: value or release
+-        channelEnabled[4] ? channelValues[4] : static_cast<uint16_t>(UINT16_MAX - 1),  // chan9: value or release (extension field)
+-        channelEnabled[5] ? channelValues[5] : static_cast<uint16_t>(UINT16_MAX - 1),  // chan10: value or release (extension field)
++        channelEnabled[0] ? channelValues[0] : releaseValue(5),                        // chan5: value or release
++        channelEnabled[1] ? channelValues[1] : releaseValue(6),                        // chan6: value or release
++        channelEnabled[2] ? channelValues[2] : releaseValue(7),                        // chan7: value or release
++        channelEnabled[3] ? channelValues[3] : releaseValue(8),                        // chan8: value or release
++        channelEnabled[4] ? channelValues[4] : releaseValue(9),                        // chan9: value or release (extension field)
++        channelEnabled[5] ? channelValues[5] : releaseValue(10),                       // chan10: value or release (extension field)
+         0,                                                                             // chan11–18: not used
+         0, 0, 0, 0, 0, 0, 0);
+     sendMessageOnLinkThreadSafe(sharedLink.get(), message);
+     _joystickAuxRcOverrideActive = true;
+ }
+ 
++void Vehicle::sendRcChannelsOverride(const std::array<uint16_t, kRcOverrideChannelCount>& values)
++{
++    const SharedLinkInterfacePtr sharedLink = vehicleLinkManager()->primaryLink().lock();
++    if (!sharedLink || sharedLink->linkConfiguration()->isHighLatency()) {
++        return;
++    }
++    mavlink_message_t message;
++    mavlink_msg_rc_channels_override_pack_chan(MAVLinkProtocol::instance()->getSystemId(), static_cast<uint8_t>(MAVLinkProtocol::getComponentId()),
++                                               sharedLink->mavlinkChannel(), &message, _systemID, static_cast<uint8_t>(_defaultComponentId), values[0], values[1], values[2],
++                                               values[3], values[4], values[5], values[6], values[7], values[8], values[9], values[10], values[11], values[12], values[13],
++                                               values[14], values[15], values[16], values[17]);
++    (void) sendMessageOnLinkThreadSafe(sharedLink.get(), message);
++}
++
+ void Vehicle::triggerSimpleCamera()
+ {
+     sendMavCommand(_defaultComponentId, MAV_CMD_DO_DIGICAM_CONTROL,
+diff --git a/src/Vehicle/Vehicle.h b/src/Vehicle/Vehicle.h
+index 59a2ae6..c421300 100644
+--- a/src/Vehicle/Vehicle.h
++++ b/src/Vehicle/Vehicle.h
+@@ -437,6 +437,20 @@ class Vehicle : public VehicleFactGroup, public VehicleTypes
+     void sendJoystickAuxRcOverrideThreadSafe(const std::array<uint16_t, kAuxRcOverrideChannelCount>& channelValues,
+                                              const std::array<bool, kAuxRcOverrideChannelCount>& channelEnabled, bool useRcOverride);
+ 
++    static constexpr int kRcOverrideChannelCount = 18;
++    /// Leaves a channel as it is: a value that does so for every channel, unlike 0.
++    static constexpr uint16_t kRcOverrideIgnore = UINT16_MAX;
++
++    /// The value that gives channel @p number, from 1, back to the RC radio.
++    static constexpr uint16_t rcOverrideRelease(int number) { return (number <= 8) ? 0 : (UINT16_MAX - 1); }
++
++    /// Sends RC_CHANNELS_OVERRIDE with @p values. The vehicle drops them after a while: repeat them to hold them.
++    void sendRcChannelsOverride(const std::array<uint16_t, kRcOverrideChannelCount>& values);
++
++    /// Channels, channel 1 in bit 0, that sendRcChannelsOverride()'s user has: the joystick, which would release those
++    /// it doesn't use, leaves them alone.
++    void setHeldRcOverrideChannels(uint32_t channels) { _heldRcOverrideChannels = channels; }
++
+     // Property accesors
+     quint32 id() const { return _systemID; }
+     int compId() const { return _compID; }
+@@ -986,6 +1000,7 @@ private slots:
+     bool _newStableFirmwareVersionAcknowledged = false;
+     VehicleSigningController* _signingController = nullptr;
+     std::atomic<bool> _joystickAuxRcOverrideActive = false;
++    std::atomic<uint32_t> _heldRcOverrideChannels = 0;
+ 
+     std::unique_ptr<SysStatusSensorInfo> _sysStatusSensorInfo;
+ 
 diff --git a/src/VideoManager/CMakeLists.txt b/src/VideoManager/CMakeLists.txt
 index cb6024e..24b40a5 100644
 --- a/src/VideoManager/CMakeLists.txt
