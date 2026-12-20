@@ -1,15 +1,13 @@
 function Stamp($what) { Write-Host "STEP $((Get-Date).ToString('HH:mm:ss.fff')) $what" }
-Start-Sleep 20
-Stamp 'lights on'; Click 382 619; Start-Sleep 1; Shot '2-lights'
-Stamp 'lights low instead'; Click 602 619; Start-Sleep 1
-Stamp 'lights low off'; Click 602 619; Start-Sleep 5
-Stamp 'horn held 1.5 s'
-[W.U]::SetCursorPos(492, 619) | Out-Null; Start-Sleep -m 300
-[W.U]::mouse_event(2,0,0,0,0); Start-Sleep -m 1500; [W.U]::mouse_event(4,0,0,0,0)
-Stamp 'horn released'; Start-Sleep 5
-Stamp 'lights on, then the vehicle is gone'; Click 382 619; Start-Sleep 2
-Stop-Process -Name rover -Force; Start-Sleep 9; Shot '6-no-link'
-Click 26 50; Start-Sleep 2; Click 65 241; Start-Sleep 8; Click 75 201; Start-Sleep 3; Shot '3-settings'
-[W.U]::SetCursorPos(600, 600) | Out-Null
-1..40 | ForEach-Object { [W.U]::mouse_event(0x0800, 0, 0, [uint32]([uint32]::MaxValue - 119), 0); Start-Sleep -m 60 }
-Start-Sleep 2; Shot '4-settings-end'
+function Files { Get-ChildItem "$env:USERPROFILE\Documents" -Recurse -Include *.mkv,*.mp4,*.mov | ForEach-Object { Write-Host "FILE $($_.Name) $($_.Length) $(ffprobe -v error -show_entries stream=codec_name,width:format=duration -of csv=p=0 $_.FullName)" } }
+Start-Sleep 5
+Stamp 'record both'; Click 581 223; Click 223 418; Start-Sleep 8; Shot '2-recording'
+Stamp 'front fills the view'; Click 649 223; Start-Sleep 4; Shot '3-full-recording'
+Stamp 'front stops'; Click 148 116; Start-Sleep 3; Shot '4-front-stopped'
+Stamp 'a camera that goes away'; Get-Process ffmpeg | Stop-Process -Force; Start-Sleep 12; Shot '5-lost'
+foreach ($cam in @(@('front','testsrc2','1280x720'), @('back','smptebars','640x480'))) {
+    Start-Process ffmpeg "-v error -re -f lavfi -i $($cam[1])=size=$($cam[2]):rate=25 -f lavfi -i sine=frequency=440 -c:v libx264 -preset ultrafast -tune zerolatency -g 25 -pix_fmt yuv420p -c:a pcm_alaw -ar 8000 -ac 1 -f rtsp rtsp://127.0.0.1:8554/$($cam[0])" -WindowStyle Hidden
+}
+Start-Sleep 30; Shot '6-back-again'
+Stamp 'back stops'; Click 223 418; Start-Sleep 3; Shot '7-all-stopped'
+Files

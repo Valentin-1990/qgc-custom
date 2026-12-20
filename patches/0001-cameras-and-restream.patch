@@ -385,7 +385,7 @@ index a51f4af..e853432 100644
              id:                     occluderViewer
 diff --git a/src/FlyView/RcButtonPanel.qml b/src/FlyView/RcButtonPanel.qml
 new file mode 100644
-index 0000000..0560e22
+index 0000000..c3eee66
 --- /dev/null
 +++ b/src/FlyView/RcButtonPanel.qml
 @@ -0,0 +1,213 @@
@@ -435,7 +435,7 @@ index 0000000..0560e22
 +                width:      root._gripSize
 +                height:     root._gripSize
 +                radius:     ScreenTools.defaultBorderRadius
-+                color:      qgcPal.button
++                color:      qgcPal.borderSubtle
 +
 +                Grid {
 +                    anchors.centerIn:   parent
@@ -449,7 +449,7 @@ index 0000000..0560e22
 +                            width:  4
 +                            height: 4
 +                            radius: 2
-+                            color:  qgcPal.buttonText
++                            color:  qgcPal.textPrimary
 +                        }
 +                    }
 +                }
@@ -1321,26 +1321,31 @@ index cb6024e..24b40a5 100644
          ${CMAKE_CURRENT_SOURCE_DIR}/Telemetry
 diff --git a/src/VideoManager/Cameras/VideoCameraList.cc b/src/VideoManager/Cameras/VideoCameraList.cc
 new file mode 100644
-index 0000000..c5c27bd
+index 0000000..92144d2
 --- /dev/null
 +++ b/src/VideoManager/Cameras/VideoCameraList.cc
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,664 @@
 +#include "VideoCameraList.h"
 +
 +#include <algorithm>
 +
++#include <QtCore/QDateTime>
 +#include <QtCore/QJsonArray>
 +#include <QtCore/QJsonDocument>
 +#include <QtCore/QJsonObject>
++#include <QtCore/QRegularExpression>
 +#include <QtCore/QScopedValueRollback>
 +#include <QtCore/QSettings>
 +#include <QtCore/QUrl>
 +#include <QtCore/QUuid>
 +
 +#include "AppMessages.h"
++#include "AppSettings.h"
 +#include "Fact.h"
 +#include "QGCLoggingCategory.h"
 +#include "QmlObjectListModel.h"
++#include "SettingsManager.h"
++#include "VideoRecordingService.h"
 +#include "VideoSettings.h"
 +#include "VideoStreamController.h"
 +#include "VideoStreamResolver.h"
@@ -1373,12 +1378,35 @@ index 0000000..c5c27bd
 +    , _id(id)
 +    , _list(list)
 +    , _stream(new VideoStreamController(VideoStreamController::Role::Tile, videoSettings, this))
++    , _recorder(new VideoRecordingService({_stream}, this))
 +{
 +#ifdef QGC_GST_STREAMING
 +    _tap = std::make_shared<StreamTap>();
 +#endif
 +    _stream->setName(QStringLiteral("camera-%1").arg(id.left(8)));
 +    _stream->setConfigFilter([this](const VideoStreamController&, std::optional<VideoReceiver::Config>& config) { config = _list->_configFor(*this); });
++
++    _recordTimer.setInterval(1000);
++    (void) connect(&_recordTimer, &QTimer::timeout, this, [this] {
++        ++_recordedSeconds;
++        emit recordedSecondsChanged();
++    });
++    (void) connect(_stream, &VideoStreamController::recordingStarted, this, &VideoCamera::_setRecordingFile);
++    (void) connect(_stream, &VideoStreamController::recordingFinished, this, [this](const QString& file, const QString& error) {
++        if (file == _recordingFile) {
++            _setRecordingFile(QString());
++        }
++        // One that failed before it began tells of its end this way alone.
++        if (!error.isEmpty() && !_stream->recording()) {
++            _setRecordRequested(false);
++        }
++    });
++    (void) connect(_stream, &VideoStreamController::recordingChanged, this, [this](bool recording) {
++        if (!recording) {
++            _setRecordingFile(QString());
++        }
++        _setRecordRequested(recording);
++    });
 +}
 +
 +VideoCamera::~VideoCamera() = default;
@@ -1394,6 +1422,63 @@ index 0000000..c5c27bd
 +    // rtspt:// has the receiver take the stream over TCP from the start, rather than try UDP first.
 +    constexpr QLatin1StringView plain("rtsp://");
 +    return (_tcp && url.startsWith(plain, Qt::CaseInsensitive)) ? (QLatin1StringView("rtspt://") + url.sliced(plain.size())) : url;
++}
++
++void VideoCamera::startRecording()
++{
++    if (_recordRequested || !usable()) {
++        return;
++    }
++    // First: the stream then changes to the main one before the recording begins, rather than in it.
++    _setRecordRequested(true);
++
++    static const QRegularExpression unsafe(QStringLiteral("[^\\p{L}\\p{N}_-]+"));
++    QString suffix = _name.simplified();
++    suffix.replace(unsafe, QStringLiteral("_"));
++    const QString directory = SettingsManager::instance()->appSettings()->videoSavePath();
++    _recorder->startRecording(VideoRecordingService::uniqueBaseName(directory, QDateTime::currentDateTime(), QLatin1Char('_') + suffix));
++    if (!_stream->recording() && !_recorder->startPending()) {
++        // Refused, as the user was told.
++        _setRecordRequested(false);
++    }
++}
++
++void VideoCamera::stopRecording()
++{
++    _recorder->stopRecording();
++    if (!_stream->recording()) {
++        _setRecordRequested(false);
++    }
++}
++
++void VideoCamera::_setRecordRequested(bool requested)
++{
++    if (requested != _recordRequested) {
++        _recordRequested = requested;
++        if (requested) {
++            _recordedSeconds = 0;
++            emit recordedSecondsChanged();
++        }
++        emit recordingChanged();
++        // The main stream while it records, whatever the window's size.
++        _stream->scheduleApply();
++    }
++}
++
++void VideoCamera::_setRecordingFile(const QString& file)
++{
++    if (file != _recordingFile) {
++        const bool wasRecording = recording();
++        _recordingFile = file;
++        if (recording() != wasRecording) {
++            if (recording()) {
++                _recordTimer.start();
++            } else {
++                _recordTimer.stop();
++            }
++            emit recordingChanged();
++        }
++    }
 +}
 +
 +void VideoCamera::setName(const QString& name)
@@ -1622,7 +1707,7 @@ index 0000000..c5c27bd
 +        return std::nullopt;
 +    }
 +    const bool streamed = _streamRequested && (&camera == _streamCamera);
-+    const bool light = !streamed && !camera.expanded() && !camera.subUrl().isEmpty() && camera.subUrlValid();
++    const bool light = !streamed && !camera.expanded() && !camera.recordRequested() && !camera.subUrl().isEmpty() && camera.subUrlValid();
 +    VideoReceiver::Config config = VideoStreamResolver::configFor(VideoStreamResolver::snapshot(_videoSettings), camera._playUrl(light ? camera.subUrl() : camera.mainUrl()));
 +    config.audio = camera.audio();
 +    config.tap = camera._tap;
@@ -1906,10 +1991,10 @@ index 0000000..c5c27bd
 +}
 diff --git a/src/VideoManager/Cameras/VideoCameraList.h b/src/VideoManager/Cameras/VideoCameraList.h
 new file mode 100644
-index 0000000..eafe02c
+index 0000000..6817ce4
 --- /dev/null
 +++ b/src/VideoManager/Cameras/VideoCameraList.h
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,277 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -1921,6 +2006,7 @@ index 0000000..eafe02c
 +#include <QtCore/QPointer>
 +#include <QtCore/QRectF>
 +#include <QtCore/QString>
++#include <QtCore/QTimer>
 +#include <QtQmlIntegration/QtQmlIntegration>
 +
 +#include "VideoReceiver.h"
@@ -1928,6 +2014,7 @@ index 0000000..eafe02c
 +class QmlObjectListModel;
 +class RtmpRestreamer;
 +class StreamTap;
++class VideoRecordingService;
 +class VideoCameraList;
 +class VideoSettings;
 +class VideoStreamController;
@@ -1958,6 +2045,12 @@ index 0000000..eafe02c
 +    /// Fills the Fly View, in place of its window: see VideoCameraList::expandedCamera.
 +    Q_PROPERTY(bool    expanded     READ expanded                  NOTIFY expandedChanged    FINAL)
 +    Q_PROPERTY(bool    listening    READ listening                 NOTIFY listeningChanged   FINAL)
++    /// Asked to record: from startRecording() until the recording ends, also while it waits for video.
++    Q_PROPERTY(bool    recordRequested READ recordRequested        NOTIFY recordingChanged   FINAL)
++    /// Video goes into a file.
++    Q_PROPERTY(bool    recording    READ recording                 NOTIFY recordingChanged   FINAL)
++    /// Of this recording, without the gaps of a lost stream.
++    Q_PROPERTY(int     recordedSeconds READ recordedSeconds        NOTIFY recordedSecondsChanged FINAL)
 +    // clang-format on
 +
 +    friend class VideoCameraList;
@@ -1994,6 +2087,17 @@ index 0000000..eafe02c
 +
 +    bool listening() const { return _listening; }
 +
++    bool recordRequested() const { return _recordRequested; }
++
++    bool recording() const { return !_recordingFile.isEmpty(); }
++
++    int recordedSeconds() const { return _recordedSeconds; }
++
++    /// Records the camera's main stream, without its sound, into the video save directory, in a file named for the time
++    /// and the camera. A stream that reconnects goes on in another file.
++    Q_INVOKABLE void startRecording();
++    Q_INVOKABLE void stopRecording();
++
 +    /// Enabled, with an address to play.
 +    bool usable() const { return _enabled && mainUrlValid(); }
 +
@@ -2015,10 +2119,14 @@ index 0000000..eafe02c
 +    void geometryChanged();
 +    void expandedChanged();
 +    void listeningChanged();
++    void recordingChanged();
++    void recordedSecondsChanged();
 +
 +private:
 +    /// @p url as the receiver takes it: with the scheme for the transport.
 +    QString _playUrl(const QString& url) const;
++    void _setRecordRequested(bool requested);
++    void _setRecordingFile(const QString& file);
 +
 +    const QString _id;
 +    VideoCameraList* const _list;
@@ -2033,6 +2141,11 @@ index 0000000..eafe02c
 +    QRectF _geometry;
 +    bool _expanded = false;
 +    bool _listening = false;
++    VideoRecordingService* const _recorder;
++    bool _recordRequested = false;
++    QString _recordingFile;
++    QTimer _recordTimer;
++    int _recordedSeconds = 0;
 +};
 +
 +/// The network cameras the user listed. Each plays in a window over the Fly View, or fills it: expandedCamera. One
@@ -3073,10 +3186,10 @@ index 0000000..4f7a127
 +    std::atomic<bool> _muted = true;
 +};
 diff --git a/src/VideoManager/Qml/CMakeLists.txt b/src/VideoManager/Qml/CMakeLists.txt
-index 6142477..e41e7f3 100644
+index 6142477..3545d06 100644
 --- a/src/VideoManager/Qml/CMakeLists.txt
 +++ b/src/VideoManager/Qml/CMakeLists.txt
-@@ -11,7 +11,14 @@ qt_add_qml_module(
+@@ -11,7 +11,15 @@ qt_add_qml_module(
      VERSION 1.0
      RESOURCE_PREFIX /qml
      QML_FILES
@@ -3084,6 +3197,7 @@ index 6142477..e41e7f3 100644
 +        CameraIconButton.qml
 +        CameraListSettings.qml
          CameraPinchZoom.qml
++        CameraRecordButton.qml
 +        CameraStreamPanel.qml
 +        CameraUrlField.qml
 +        CameraWindow.qml
@@ -3325,6 +3439,88 @@ index 0000000..31f69fe
 +            url:                root.cameraList.streamUrl
 +            valid:              root.cameraList.streamUrlValid
 +            onEdited:           (url) => { root.cameraList.streamUrl = url }
++        }
++    }
++}
+diff --git a/src/VideoManager/Qml/CameraRecordButton.qml b/src/VideoManager/Qml/CameraRecordButton.qml
+new file mode 100644
+index 0000000..758c88a
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraRecordButton.qml
+@@ -0,0 +1,76 @@
++import QtQuick
++
++import QGroundControl
++import QGroundControl.Controls
++
++// Records a camera, and tells for how long: red while video goes into a file, orange while the recording waits for it.
++MouseArea {
++    id: root
++
++    property VideoCamera camera
++    property real size: ScreenTools.defaultFontPixelHeight * 1.8
++
++    readonly property bool _requested: !!root.camera && root.camera.recordRequested
++    readonly property bool _writing: !!root.camera && root.camera.recording
++    readonly property int _seconds: root.camera ? root.camera.recordedSeconds : 0
++
++    function _toggle() {
++        if (root._requested) {
++            root.camera.stopRecording()
++        } else {
++            root.camera.startRecording()
++        }
++    }
++
++    width:          content.width
++    height:         root.size
++    hoverEnabled:   !ScreenTools.isMobile
++    cursorShape:    Qt.PointingHandCursor
++    onClicked:      root._toggle()
++
++    QGCPalette { id: qgcPal }
++
++    Rectangle {
++        anchors.fill:   parent
++        color:          "white"
++        opacity:        root.pressed ? 0.4 : (root.containsMouse ? 0.2 : 0)
++    }
++
++    Row {
++        id: content
++
++        Item {
++            width:  root.size
++            height: root.size
++
++            Rectangle {
++                anchors.centerIn:   parent
++                width:              root.size * 0.6
++                height:             width
++                radius:             width / 2
++                color:              "transparent"
++                border.color:       "white"
++                border.width:       2
++            }
++
++            // A dot to start, a square to stop.
++            Rectangle {
++                anchors.centerIn:   parent
++                width:              root.size * (root._requested ? 0.26 : 0.36)
++                height:             width
++                radius:             root._requested ? 1 : width / 2
++                color:              root._requested && !root._writing ? qgcPal.colorOrange : qgcPal.colorRed
++            }
++        }
++
++        QGCLabel {
++            height:             root.size
++            verticalAlignment:  Text.AlignVCenter
++            rightPadding:       ScreenTools.defaultFontPixelWidth / 2
++            visible:            root._requested
++            color:              root._writing ? qgcPal.colorRed : qgcPal.colorOrange
++            font.bold:          true
++            text:               Math.floor(root._seconds / 60).toString().padStart(2, "0") + ":" + (root._seconds % 60).toString().padStart(2, "0")
 +        }
 +    }
 +}
@@ -3593,10 +3789,10 @@ index 0000000..a2a9c51
 +}
 diff --git a/src/VideoManager/Qml/CameraWindow.qml b/src/VideoManager/Qml/CameraWindow.qml
 new file mode 100644
-index 0000000..83b0742
+index 0000000..8534b5c
 --- /dev/null
 +++ b/src/VideoManager/Qml/CameraWindow.qml
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,190 @@
 +import QtQuick
 +
 +import QGroundControl
@@ -3719,6 +3915,11 @@ index 0000000..83b0742
 +            anchors.right:  parent.right
 +            anchors.top:    parent.top
 +
++            CameraRecordButton {
++                size:   root._buttonSize
++                camera: root.camera
++            }
++
 +            CameraIconButton {
 +                size:       root._buttonSize
 +                visible:    root.camera.audio
@@ -3784,10 +3985,10 @@ index 0000000..83b0742
 +}
 diff --git a/src/VideoManager/Qml/CameraWindows.qml b/src/VideoManager/Qml/CameraWindows.qml
 new file mode 100644
-index 0000000..5d245e5
+index 0000000..e3364cc
 --- /dev/null
 +++ b/src/VideoManager/Qml/CameraWindows.qml
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,100 @@
 +pragma ComponentBehavior: Bound
 +
 +import QtQuick
@@ -3861,6 +4062,11 @@ index 0000000..5d245e5
 +                elide:              Text.ElideRight
 +            }
 +
++            CameraRecordButton {
++                size:   expandedBar._buttonSize
++                camera: root._expandedCamera
++            }
++
 +            CameraIconButton {
 +                size:       expandedBar._buttonSize
 +                visible:    !!root._expandedCamera && root._expandedCamera.audio
@@ -3912,6 +4118,56 @@ index 125f8ba..e6ed9f0 100644
  
          /// @p other describes the stream this one does: they differ in autoReconnect at most.
          bool sameStreamAs(const Config& other) const
+diff --git a/src/VideoManager/Recording/VideoRecordingService.cc b/src/VideoManager/Recording/VideoRecordingService.cc
+index 90f663d..aa24f40 100644
+--- a/src/VideoManager/Recording/VideoRecordingService.cc
++++ b/src/VideoManager/Recording/VideoRecordingService.cc
+@@ -252,9 +252,9 @@ QString VideoRecordingService::recordingFile(const QString& directory, const QSt
+     return source->taggedFile(QStringLiteral("%1/%2.%3").arg(directory, baseName, VideoReceiver::fileExtension(format)));
+ }
+ 
+-QString VideoRecordingService::uniqueBaseName(const QString& directory, const QDateTime& time)
++QString VideoRecordingService::uniqueBaseName(const QString& directory, const QDateTime& time, const QString& suffix)
+ {
+-    const QString timestamp = time.toString(QStringLiteral("yyyy-MM-dd_hh.mm.ss"));
++    const QString timestamp = time.toString(QStringLiteral("yyyy-MM-dd_hh.mm.ss")) + suffix;
+     const QDir dir(directory);
+     QString baseName = timestamp;
+     for (int counter = 2; !dir.entryList({baseName + QStringLiteral(".*")}, QDir::Files).isEmpty(); counter++) {
+diff --git a/src/VideoManager/Recording/VideoRecordingService.h b/src/VideoManager/Recording/VideoRecordingService.h
+index e25b49b..8042820 100644
+--- a/src/VideoManager/Recording/VideoRecordingService.h
++++ b/src/VideoManager/Recording/VideoRecordingService.h
+@@ -44,6 +44,9 @@ class VideoRecordingService : public QObject
+     /// True while any source records.
+     bool recording() const { return _recording; }
+ 
++    /// True while a start waits for the storage limit to make room.
++    bool startPending() const { return _pendingStart.has_value(); }
++
+     /// Records every source that plays and isn't in a tile into the video save directory as "<baseName>.<ext>", the
+     /// thermal stream as "<baseName>.thermalVideo.<ext>": also while its view is off, when it connects for the
+     /// recording. An empty @p baseName picks a timestamped name that no file has, under any extension; a given one
+@@ -57,7 +60,8 @@ class VideoRecordingService : public QObject
+ 
+     static QString recordingFile(const QString& directory, const QString& baseName, const VideoStreamController* source, VideoReceiver::FileFormat format);
+     /// @p time as "yyyy-MM-dd_hh.mm.ss", suffixed "_2", "_3"... while files of that name exist in @p directory.
+-    static QString uniqueBaseName(const QString& directory, const QDateTime& time);
++    /// @p suffix follows the time.
++    static QString uniqueBaseName(const QString& directory, const QDateTime& time, const QString& suffix = {});
+     /// Deletes the oldest recordings and subtitle files in @p directory until they use less than @p maxBytes. Leaves
+     /// the files being written: @p openFiles, and any written within the last minute, as a recording's file is before
+     /// it reports its first frame. Returns the deleted files.
+@@ -86,7 +90,8 @@ class VideoRecordingService : public QObject
+     QList<VideoStreamController*> _sources;
+     SubtitleWriter* const _subtitleWriter;
+     bool _recording = false;
+-    QSet<QString> _recordingFiles;
++    /// Of every service: each prunes the same directory, and must leave the files of the others.
++    static inline QSet<QString> _recordingFiles;
+     /// While recording: the files grow, and a long recording's closed parts can make room for its next ones.
+     QTimer _storageLimitTimer;
+     /// The bytes free on the volume of a directory; negative when that isn't known.
 diff --git a/src/VideoManager/Streams/VideoStreamController.cc b/src/VideoManager/Streams/VideoStreamController.cc
 index d5ca963..b0d71b4 100644
 --- a/src/VideoManager/Streams/VideoStreamController.cc
