@@ -43,7 +43,7 @@ jobs:
         shell: pwsh
         run: |
           if ('${{ matrix.sound }}' -eq 'no-decoder') {
-            Get-ChildItem "$env:ProgramFiles" -Recurse -Filter gstalaw.dll | Remove-Item -Verbose
+            Remove-Item "$env:ProgramFiles\QGroundControl\lib\gstreamer-1.0\gstalaw.dll" -Verbose
           }
           Copy-Item tests\ui_steps.ps1 steps.ps1
           .\tests\ui_test.ps1

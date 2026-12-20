@@ -30,7 +30,7 @@ index 6dd6e82..3fb86cb 100644
          "rtpmanager",
          "rtsp",
 diff --git a/src/AppSettings/pages/Video.SettingsUI.json b/src/AppSettings/pages/Video.SettingsUI.json
-index dfab352..31a8049 100644
+index dfab352..184dc0a 100644
 --- a/src/AppSettings/pages/Video.SettingsUI.json
 +++ b/src/AppSettings/pages/Video.SettingsUI.json
 @@ -15,6 +15,11 @@
@@ -45,6 +45,15 @@ index dfab352..31a8049 100644
          {
              "heading": "Video Source",
              "keywords": ["video source", "camera", "stream", "usb camera", "resolution", "frame rate", "camera format", "white balance", "zoom", "exposure", "focus", "tile"],
+@@ -79,7 +84,7 @@
+         {
+             "heading": "Connection",
+             "keywords": ["rtsp", "tcp", "udp", "mpegts", "video url", "stream url"],
+-            "showWhen": "!sourceDisabled && !autoStreamConfig && isStreamSource",
++            "showWhen": "!sourceDisabled && !autoStreamConfig && isStreamSource && !QGroundControl.videoManager.cameraList.mainCamera",
+             "controls": [
+                 {
+                     "setting": "videoSettings.rtspUrl",
 diff --git a/src/FlyView/FlyView.qml b/src/FlyView/FlyView.qml
 index a51f4af..fe65546 100644
 --- a/src/FlyView/FlyView.qml
