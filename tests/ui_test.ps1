@@ -71,7 +71,7 @@ $text += "`r`n[RcButtonList]`r`nbuttons=`"" + $buttons.Replace('"','\"') + "`"`r
 New-Item -ItemType Directory -Force sitl | Out-Null
 $base = 'https://firmware.ardupilot.org/Tools/MissionPlanner/sitl'
 $page = (Invoke-WebRequest "$base/" -UseBasicParsing).Content
-$files = [regex]::Matches($page, 'href="([^"/?]+\.(dll|elf|exe))"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+$files = [regex]::Matches($page, '([\w.+-]+\.(dll|elf|exe))\b') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 Write-Host "sitl files: $files"
 $files | Where-Object { $_ -match '\.dll$|Rover' } | ForEach-Object { Invoke-WebRequest "$base/$_" -OutFile "sitl\$_" }
 $rover = Get-ChildItem sitl -Filter *Rover* | Select-Object -First 1
