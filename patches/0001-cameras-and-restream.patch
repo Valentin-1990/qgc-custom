@@ -3444,10 +3444,10 @@ index 0000000..31f69fe
 +}
 diff --git a/src/VideoManager/Qml/CameraRecordButton.qml b/src/VideoManager/Qml/CameraRecordButton.qml
 new file mode 100644
-index 0000000..758c88a
+index 0000000..6c955c0
 --- /dev/null
 +++ b/src/VideoManager/Qml/CameraRecordButton.qml
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,82 @@
 +import QtQuick
 +
 +import QGroundControl
@@ -3513,12 +3513,18 @@ index 0000000..758c88a
 +            }
 +        }
 +
++        // White on a colour of its own: the video shows through the bar.
 +        QGCLabel {
-+            height:             root.size
-+            verticalAlignment:  Text.AlignVCenter
-+            rightPadding:       ScreenTools.defaultFontPixelWidth / 2
-+            visible:            root._requested
-+            color:              root._writing ? qgcPal.colorRed : qgcPal.colorOrange
++            id:                     timeLabel
++            anchors.verticalCenter: parent.verticalCenter
++            leftPadding:            ScreenTools.defaultFontPixelWidth / 2
++            rightPadding:           ScreenTools.defaultFontPixelWidth / 2
++            visible:                root._requested
++            color:                  "white"
++            background:             Rectangle {
++                radius: 2
++                color:  root._writing ? "#c62828" : "#b35900"
++            }
 +            font.bold:          true
 +            text:               Math.floor(root._seconds / 60).toString().padStart(2, "0") + ":" + (root._seconds % 60).toString().padStart(2, "0")
 +        }
