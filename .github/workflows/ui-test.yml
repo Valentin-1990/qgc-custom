@@ -34,7 +34,6 @@ jobs:
         shell: pwsh
         run: |
           $id = gh run list -w "Build Windows" -s success -L 1 --json databaseId --jq '.[0].databaseId'
-          if ('${{ matrix.sound }}' -eq 'no-decoder') { $id = 50542368766 }  # unmodified QGroundControl, for comparison
           Write-Host "build $id"
           gh run download $id -n QGroundControl-custom-windows-x64
           Start-Process .\QGroundControl-installer-AMD64.exe /S -Wait
@@ -45,7 +44,7 @@ jobs:
         shell: pwsh
         run: |
           if ('${{ matrix.sound }}' -eq 'no-decoder') {
-            Remove-Item -ErrorAction Ignore "$env:ProgramFiles\QGroundControl\lib\gstreamer-1.0\gstalaw.dll" -Verbose
+            Remove-Item "$env:ProgramFiles\QGroundControl\lib\gstreamer-1.0\gstalaw.dll" -Verbose
           }
           Copy-Item tests\ui_steps.ps1 steps.ps1
           .\tests\ui_test.ps1
