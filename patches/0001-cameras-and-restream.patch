@@ -385,10 +385,10 @@ index a51f4af..e853432 100644
              id:                     occluderViewer
 diff --git a/src/FlyView/RcButtonPanel.qml b/src/FlyView/RcButtonPanel.qml
 new file mode 100644
-index 0000000..0848c92
+index 0000000..0560e22
 --- /dev/null
 +++ b/src/FlyView/RcButtonPanel.qml
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,213 @@
 +pragma ComponentBehavior: Bound
 +
 +import QtQuick
@@ -402,6 +402,7 @@ index 0000000..0848c92
 +    id: root
 +
 +    readonly property real _margin: ScreenTools.defaultFontPixelWidth * 0.75
++    readonly property real _gripSize: ScreenTools.defaultFontPixelHeight * 1.7
 +    readonly property string _settingsKey: "RcButtonPanel"
 +    property bool _expanded: QGroundControl.loadBoolGlobalSetting(root._settingsKey + "Expanded", true)
 +    property real _placeX: parseFloat(QGroundControl.loadGlobalSetting(root._settingsKey + "X", "0.3"))
@@ -431,8 +432,8 @@ index 0000000..0848c92
 +            spacing: root._margin
 +
 +            Rectangle {
-+                width:      ScreenTools.minTouchPixels * 0.6
-+                height:     ScreenTools.minTouchPixels * 0.6
++                width:      root._gripSize
++                height:     root._gripSize
 +                radius:     ScreenTools.defaultBorderRadius
 +                color:      qgcPal.button
 +
@@ -478,7 +479,7 @@ index 0000000..0848c92
 +            }
 +
 +            QGCButton {
-+                width:          ScreenTools.minTouchPixels * 0.6
++                width:          root._gripSize
 +                leftPadding:    0
 +                rightPadding:   0
 +                small:          true
@@ -562,32 +563,37 @@ index 0000000..0848c92
 +                        }
 +                    }
 +
-+                    contentItem: Column {
-+                        QGCLabel {
-+                            width:                  parent.width
-+                            horizontalAlignment:    Text.AlignHCenter
-+                            text:                   channelButton.rcButton ? channelButton.rcButton.label : ""
-+                            textFormat:             Text.PlainText
-+                            color:                  stateLabel.color
-+                            elide:                  Text.ElideRight
-+                            font.bold:              true
-+                        }
++                    contentItem: Item {
++                        Column {
++                            width:              parent.width
++                            anchors.centerIn:   parent
 +
-+                        // ON only once the vehicle reports the channel there.
-+                        QGCLabel {
-+                            id:                     stateLabel
-+                            width:                  parent.width
-+                            horizontalAlignment:    Text.AlignHCenter
-+                            font.pointSize:         ScreenTools.smallFontPointSize
-+                            color:                  channelButton.on ? root._textColorOn(channelButton.buttonColor) : "white"
-+                            text: {
-+                                if (!channelButton.on) {
-+                                    return qsTr("OFF")
++                            QGCLabel {
++                                width:                  parent.width
++                                horizontalAlignment:    Text.AlignHCenter
++                                text:                   channelButton.rcButton ? channelButton.rcButton.label : ""
++                                textFormat:             Text.PlainText
++                                color:                  stateLabel.color
++                                elide:                  Text.ElideRight
++                                font.bold:              true
++                            }
++
++                            // ON only once the vehicle reports the channel there.
++                            QGCLabel {
++                                id:                     stateLabel
++                                width:                  parent.width
++                                horizontalAlignment:    Text.AlignHCenter
++                                font.pointSize:         ScreenTools.smallFontPointSize
++                                color:                  channelButton.on ? root._textColorOn(channelButton.buttonColor) : "white"
++                                text: {
++                                    if (!channelButton.on) {
++                                        return qsTr("OFF")
++                                    }
++                                    if (!RcButtonList.available) {
++                                        return qsTr("NO LINK")
++                                    }
++                                    return channelButton.rcButton.confirmed ? qsTr("ON") : qsTr("SENT...")
 +                                }
-+                                if (!RcButtonList.available) {
-+                                    return qsTr("NO LINK")
-+                                }
-+                                return channelButton.rcButton.confirmed ? qsTr("ON") : qsTr("SENT...")
 +                            }
 +                        }
 +                    }
