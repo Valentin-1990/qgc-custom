@@ -1,0 +1,249 @@
+diff --git a/src/Toolbar/FlyViewToolBar.qml b/src/Toolbar/FlyViewToolBar.qml
+index 75da4d1..c9b018c 100644
+--- a/src/Toolbar/FlyViewToolBar.qml
++++ b/src/Toolbar/FlyViewToolBar.qml
+@@ -4,6 +4,7 @@ import QtQuick.Layouts
+ import QGroundControl
+ import QGroundControl.Controls
+ import QGroundControl.FlyView
++import QGroundControl.VideoManager
+ 
+ Item {
+     required property var guidedValueSlider
+@@ -100,6 +101,11 @@ Item {
+                         Layout.fillHeight:  true
+                         visible:            _activeVehicle
+                     }
++
++                    CameraToolBarControls {
++                        objectName:         "toolbar_cameraControls"
++                        Layout.fillHeight:  true
++                    }
+                 }
+             }
+             Item {
+diff --git a/src/VideoManager/Qml/CMakeLists.txt b/src/VideoManager/Qml/CMakeLists.txt
+index a6e03ea..4d284de 100644
+--- a/src/VideoManager/Qml/CMakeLists.txt
++++ b/src/VideoManager/Qml/CMakeLists.txt
+@@ -18,6 +18,7 @@ qt_add_qml_module(
+         CameraRecordButton.qml
+         CameraStreamPanel.qml
+         CameraTalkButton.qml
++        CameraToolBarControls.qml
+         CameraUrlField.qml
+         CameraWindow.qml
+         CameraWindows.qml
+diff --git a/src/VideoManager/Qml/CameraIconButton.qml b/src/VideoManager/Qml/CameraIconButton.qml
+index 8cfb468..c7e0387 100644
+--- a/src/VideoManager/Qml/CameraIconButton.qml
++++ b/src/VideoManager/Qml/CameraIconButton.qml
+@@ -10,6 +10,7 @@ MouseArea {
+     property real size: ScreenTools.defaultFontPixelHeight * 1.8
+     property url icon
+     property bool highlight: false
++    property color iconColor: "white"
+ 
+     width:          root.size
+     height:         root.size
+@@ -30,6 +31,6 @@ MouseArea {
+         width:              height
+         sourceSize.height:  height
+         source:             root.icon
+-        color:              root.highlight ? qgcPal.colorGreen : "white"
++        color:              root.highlight ? qgcPal.colorGreen : root.iconColor
+     }
+ }
+diff --git a/src/VideoManager/Qml/CameraRecordButton.qml b/src/VideoManager/Qml/CameraRecordButton.qml
+index a37cfd3..dd82a7c 100644
+--- a/src/VideoManager/Qml/CameraRecordButton.qml
++++ b/src/VideoManager/Qml/CameraRecordButton.qml
+@@ -9,6 +9,7 @@ MouseArea {
+ 
+     property VideoCamera camera
+     property real size: ScreenTools.defaultFontPixelHeight * 1.8
++    property color iconColor: "white"
+ 
+     readonly property bool _requested: !!root.camera && root.camera.recordRequested
+     readonly property bool _writing: !!root.camera && root.camera.recording
+@@ -49,7 +50,7 @@ MouseArea {
+                 height:             width
+                 radius:             width / 2
+                 color:              "transparent"
+-                border.color:       "white"
++                border.color:       root.iconColor
+                 border.width:       2
+             }
+ 
+diff --git a/src/VideoManager/Qml/CameraTalkButton.qml b/src/VideoManager/Qml/CameraTalkButton.qml
+index e6db99f..3be531e 100644
+--- a/src/VideoManager/Qml/CameraTalkButton.qml
++++ b/src/VideoManager/Qml/CameraTalkButton.qml
+@@ -11,6 +11,7 @@ MouseArea {
+     property VideoCamera camera
+     property VideoCameraList cameraList: QGroundControl.videoManager.cameraList
+     property real size: ScreenTools.defaultFontPixelHeight * 1.8
++    property color iconColor: "white"
+ 
+     readonly property bool _talking: !!root.camera && root.camera.talking
+     readonly property bool _live: root._talking && (root.cameraList.talkState === VideoCameraList.Talking)
+@@ -57,7 +58,7 @@ MouseArea {
+         width:              height
+         sourceSize.height:  height
+         source:             "qrc:/InstrumentValueIcons/mic.svg"
+-        color:              "white"
++        color:              root._talking ? "white" : root.iconColor
+     }
+ 
+     Rectangle {
+diff --git a/src/VideoManager/Qml/CameraToolBarControls.qml b/src/VideoManager/Qml/CameraToolBarControls.qml
+new file mode 100644
+index 0000000..b6923cf
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraToolBarControls.qml
+@@ -0,0 +1,58 @@
++import QtQuick
++import QtQuick.Layouts
++
++import QGroundControl
++import QGroundControl.Controls
++
++// The controls of the camera that fills the Fly View, in the toolbar: its name, recording, talking to its speakers,
++// listening to it and shrinking it back to its window. Hidden while no camera fills the view.
++RowLayout {
++    id: root
++
++    property VideoCameraList cameraList: QGroundControl.videoManager.cameraList
++    property real buttonSize: ScreenTools.toolbarHeight * 0.8
++
++    readonly property VideoCamera _camera: root.cameraList.expandedCamera
++
++    spacing: ScreenTools.defaultFontPixelWidth / 2
++    visible: !!root._camera
++
++    QGCPalette { id: qgcPal }
++
++    QGCLabel {
++        Layout.maximumWidth:    ScreenTools.defaultFontPixelWidth * 16
++        text:                   root._camera ? root._camera.name : ""
++        textFormat:             Text.PlainText
++        elide:                  Text.ElideRight
++    }
++
++    CameraRecordButton {
++        size:       root.buttonSize
++        camera:     root._camera
++        iconColor:  qgcPal.text
++    }
++
++    CameraTalkButton {
++        size:       root.buttonSize
++        camera:     root._camera
++        cameraList: root.cameraList
++        iconColor:  qgcPal.text
++        visible:    !!root._camera && root._camera.talkUrlValid
++    }
++
++    CameraIconButton {
++        size:       root.buttonSize
++        iconColor:  qgcPal.text
++        visible:    !!root._camera && root._camera.audio
++        highlight:  !!root._camera && root._camera.listening
++        icon:       highlight ? "qrc:/InstrumentValueIcons/volume-up.svg" : "qrc:/InstrumentValueIcons/volume-off.svg"
++        onClicked:  root.cameraList.toggleListening(root._camera)
++    }
++
++    CameraIconButton {
++        size:       root.buttonSize
++        iconColor:  qgcPal.text
++        icon:       "qrc:/InstrumentValueIcons/close.svg"
++        onClicked:  root.cameraList.expandedCamera = null
++    }
++}
+diff --git a/src/VideoManager/Qml/CameraWindows.qml b/src/VideoManager/Qml/CameraWindows.qml
+index f2610a8..3d657b6 100644
+--- a/src/VideoManager/Qml/CameraWindows.qml
++++ b/src/VideoManager/Qml/CameraWindows.qml
+@@ -5,8 +5,8 @@ import QtQuick
+ import QGroundControl
+ import QGroundControl.Controls
+ 
+-// The listed network cameras over the Fly View: a window for each one that is on, the controls of the
+-// one that fills the view, and the panel that sends one of them on to a server.
++// The listed network cameras over the Fly View: a window for each one that is on, and the panel that sends one of
++// them on to a server. The controls of the one that fills the view are in the toolbar: CameraToolBarControls.
+ Item {
+     id: root
+ 
+@@ -15,7 +15,6 @@ Item {
+     /// Takes the picture of the expanded camera.
+     required property Item expandedHost
+ 
+-    readonly property VideoCamera _expandedCamera: root.cameraList.expandedCamera
+     property int _topZ: 0
+ 
+     Repeater {
+@@ -42,63 +41,6 @@ Item {
+         }
+     }
+ 
+-    // The expanded camera's name and buttons, beside the Fly View's tool strip.
+-    Rectangle {
+-        id: expandedBar
+-
+-        readonly property real _buttonSize: ScreenTools.defaultFontPixelHeight * 2.4
+-
+-        x:              ScreenTools.defaultFontPixelWidth * 11
+-        y:              ScreenTools.defaultFontPixelHeight
+-        z:              root._topZ + 1
+-        width:          expandedRow.width
+-        height:         expandedBar._buttonSize
+-        radius:         ScreenTools.defaultBorderRadius
+-        color:          Qt.rgba(0, 0, 0, 0.6)
+-        visible:        !!root._expandedCamera
+-
+-        Row {
+-            id:         expandedRow
+-            leftPadding: ScreenTools.defaultFontPixelWidth
+-
+-            QGCLabel {
+-                width:              Math.min(implicitWidth, ScreenTools.defaultFontPixelWidth * 16)
+-                height:             expandedBar._buttonSize
+-                verticalAlignment:  Text.AlignVCenter
+-                text:               root._expandedCamera ? root._expandedCamera.name : ""
+-                textFormat:         Text.PlainText
+-                color:              "white"
+-                elide:              Text.ElideRight
+-            }
+-
+-            CameraRecordButton {
+-                size:   expandedBar._buttonSize
+-                camera: root._expandedCamera
+-            }
+-
+-            CameraTalkButton {
+-                size:       expandedBar._buttonSize
+-                camera:     root._expandedCamera
+-                cameraList: root.cameraList
+-                visible:    !!root._expandedCamera && root._expandedCamera.talkUrlValid
+-            }
+-
+-            CameraIconButton {
+-                size:       expandedBar._buttonSize
+-                visible:    !!root._expandedCamera && root._expandedCamera.audio
+-                highlight:  !!root._expandedCamera && root._expandedCamera.listening
+-                icon:       highlight ? "qrc:/InstrumentValueIcons/volume-up.svg" : "qrc:/InstrumentValueIcons/volume-off.svg"
+-                onClicked:  root.cameraList.toggleListening(root._expandedCamera)
+-            }
+-
+-            CameraIconButton {
+-                size:       expandedBar._buttonSize
+-                icon:       "qrc:/InstrumentValueIcons/close.svg"
+-                onClicked:  root.cameraList.expandedCamera = null
+-            }
+-        }
+-    }
+-
+     CameraStreamPanel {
+         cameraList: root.cameraList
+         visible:    root.cameraList.cameras.count > 0 && !QGroundControl.videoManager.fullScreen
