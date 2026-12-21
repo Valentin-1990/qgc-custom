@@ -1,0 +1,1103 @@
+diff --git a/src/VideoManager/CMakeLists.txt b/src/VideoManager/CMakeLists.txt
+index 24b40a5..def5f40 100644
+--- a/src/VideoManager/CMakeLists.txt
++++ b/src/VideoManager/CMakeLists.txt
+@@ -12,6 +12,8 @@ target_sources(
+     PRIVATE
+         VideoManager.cc
+         VideoManager.h
++        Cameras/CameraControl.cc
++        Cameras/CameraControl.h
+         Cameras/VideoCameraList.cc
+         Cameras/VideoCameraList.h
+         Recording/SubtitleWriter.cc
+diff --git a/src/VideoManager/Cameras/CameraControl.cc b/src/VideoManager/Cameras/CameraControl.cc
+new file mode 100644
+index 0000000..24ee0bd
+--- /dev/null
++++ b/src/VideoManager/Cameras/CameraControl.cc
+@@ -0,0 +1,157 @@
++#include "CameraControl.h"
++
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++#include <QtCore/QUrl>
++#include <QtNetwork/QNetworkAccessManager>
++#include <QtNetwork/QNetworkReply>
++#include <QtNetwork/QNetworkRequest>
++
++#include "QGCLoggingCategory.h"
++
++QGC_LOGGING_CATEGORY(PiBridgeControlLog, "Video.PiBridgeControl")
++
++namespace {
++
++/// The Pi Bridge waits up to 4 s for the camera, twice for some commands.
++constexpr int kControlTimeoutMs = 12000;
++
++QStringList kControlStrings(const QJsonValue& value)
++{
++    QStringList strings;
++    for (const QJsonValue& item : value.toArray()) {
++        strings.append(item.toString());
++    }
++    return strings;
++}
++
++}  // namespace
++
++CameraControl::CameraControl(QObject* parent)
++    : QObject(parent)
++{
++}
++
++CameraControl::~CameraControl()
++{
++    if (_reply) {
++        _reply->abort();
++    }
++}
++
++bool CameraControl::isValidUrl(const QString& url)
++{
++    const QUrl parsed(url);
++    return parsed.isValid() && ((parsed.scheme() == QLatin1String("http")) || (parsed.scheme() == QLatin1String("https"))) &&
++           !parsed.host().isEmpty();
++}
++
++void CameraControl::setTarget(const QString& url, const QString& key)
++{
++    if ((url == _url) && (key == _key)) {
++        return;
++    }
++    const bool wasAvailable = available();
++    _url = url;
++    _key = key;
++    if (_reply) {
++        _reply->abort();
++    }
++    _clearState();
++    _error.clear();
++    emit stateChanged();
++    if (available() != wasAvailable) {
++        emit availableChanged();
++    }
++}
++
++bool CameraControl::available() const
++{
++    return isValidUrl(_url) && !_key.isEmpty();
++}
++
++void CameraControl::refresh()
++{
++    _send(QByteArray());
++}
++
++void CameraControl::setDayNight(const QString& mode)
++{
++    _send(QJsonDocument(QJsonObject{{QStringLiteral("daynight"), mode}}).toJson(QJsonDocument::Compact));
++}
++
++void CameraControl::setIr(const QString& state)
++{
++    _send(QJsonDocument(QJsonObject{{QStringLiteral("ir"), state}}).toJson(QJsonDocument::Compact));
++}
++
++void CameraControl::_send(const QByteArray& body)
++{
++    if (!available()) {
++        return;
++    }
++    if (!_manager) {
++        _manager = new QNetworkAccessManager(this);
++    }
++    if (_reply) {
++        _reply->abort();
++    }
++
++    QNetworkRequest request{QUrl(_url)};
++    request.setTransferTimeout(kControlTimeoutMs);
++    request.setRawHeader("Authorization", "Bearer " + _key.toUtf8());
++    if (body.isEmpty()) {
++        _reply = _manager->get(request);
++    } else {
++        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
++        _reply = _manager->post(request, body);
++    }
++    QNetworkReply* const reply = _reply;
++    (void) connect(reply, &QNetworkReply::finished, this, [this, reply] { _onFinished(reply); });
++    emit stateChanged();
++}
++
++void CameraControl::_onFinished(QNetworkReply* reply)
++{
++    reply->deleteLater();
++    if (reply != _reply) {
++        return;
++    }
++    _reply.clear();
++
++    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
++    const QJsonObject json = QJsonDocument::fromJson(reply->readAll()).object();
++    if (reply->error() == QNetworkReply::OperationCanceledError) {
++        _error = tr("Pi Bridge doesn't respond.");
++    } else if (status == 401) {
++        _error = tr("Pi Bridge refused the key.");
++    } else if ((status == 0) || (json.isEmpty() && (reply->error() != QNetworkReply::NoError))) {
++        _error = tr("No connection to Pi Bridge.");
++    } else if (json.contains(QLatin1String("detail"))) {
++        _error = json[QLatin1String("detail")].toString();
++    } else if (!json[QLatin1String("ok")].toBool()) {
++        _error = json[QLatin1String("error")].toString();
++        _clearState();
++    } else {
++        _error.clear();
++        _cameraModel = QStringList{json[QLatin1String("vendor")].toString(), json[QLatin1String("model")].toString()}.join(QLatin1Char(' ')).trimmed();
++        _dayNight = json[QLatin1String("daynight")].toString();
++        _dayNightModes = kControlStrings(json[QLatin1String("daynight_modes")]);
++        _ir = json[QLatin1String("ir")].toString();
++        _irStates = kControlStrings(json[QLatin1String("ir_states")]);
++    }
++    if (!_error.isEmpty()) {
++        qCDebug(PiBridgeControlLog) << "Camera control failed:" << status << reply->errorString() << _error;
++    }
++    emit stateChanged();
++}
++
++void CameraControl::_clearState()
++{
++    _cameraModel.clear();
++    _dayNight.clear();
++    _dayNightModes.clear();
++    _ir.clear();
++    _irStates.clear();
++}
+diff --git a/src/VideoManager/Cameras/CameraControl.h b/src/VideoManager/Cameras/CameraControl.h
+new file mode 100644
+index 0000000..2221d12
+--- /dev/null
++++ b/src/VideoManager/Cameras/CameraControl.h
+@@ -0,0 +1,92 @@
++#pragma once
++
++#include <QtCore/QObject>
++#include <QtCore/QPointer>
++#include <QtCore/QString>
++#include <QtCore/QStringList>
++#include <QtQmlIntegration/QtQmlIntegration>
++
++class QNetworkAccessManager;
++class QNetworkReply;
++
++/// \brief Day/night and the infrared light of a camera, which a Pi Bridge sets over ONVIF for it: what its web API at
++/// "/api/cameras/<name>/control" gives, with the key that the Pi Bridge made for the ground station.
++///
++/// The camera's state comes from refresh() and from each command's answer. One request at a time: a new one replaces
++/// the one that runs.
++class CameraControl : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_UNCREATABLE("")
++
++    // clang-format off
++    /// An address and a key to send commands with.
++    Q_PROPERTY(bool        available     READ available     NOTIFY availableChanged FINAL)
++    Q_PROPERTY(bool        busy          READ busy          NOTIFY stateChanged     FINAL)
++    /// Why the last request failed; empty after one that worked.
++    Q_PROPERTY(QString     error         READ error         NOTIFY stateChanged     FINAL)
++    /// The camera's maker and model, as it tells them.
++    Q_PROPERTY(QString     cameraModel   READ cameraModel   NOTIFY stateChanged     FINAL)
++    /// "day", "night" or "auto"; empty while unknown.
++    Q_PROPERTY(QString     dayNight      READ dayNight      NOTIFY stateChanged     FINAL)
++    /// Of "day", "night" and "auto", the modes the camera has.
++    Q_PROPERTY(QStringList dayNightModes READ dayNightModes NOTIFY stateChanged     FINAL)
++    /// "On", "Off" or "Auto", as last set: cameras don't tell it; empty while unknown.
++    Q_PROPERTY(QString     ir            READ ir            NOTIFY stateChanged     FINAL)
++    /// Of "On", "Off" and "Auto", the states the camera's light takes.
++    Q_PROPERTY(QStringList irStates      READ irStates      NOTIFY stateChanged     FINAL)
++    // clang-format on
++
++public:
++    explicit CameraControl(QObject* parent = nullptr);
++    ~CameraControl() override;
++
++    /// An http:// or https:// URL with a host.
++    static bool isValidUrl(const QString& url);
++
++    /// Where the commands go, and the key they carry. Forgets the camera's state.
++    void setTarget(const QString& url, const QString& key);
++
++    bool available() const;
++
++    bool busy() const { return !_reply.isNull(); }
++
++    QString error() const { return _error; }
++
++    QString cameraModel() const { return _cameraModel; }
++
++    QString dayNight() const { return _dayNight; }
++
++    QStringList dayNightModes() const { return _dayNightModes; }
++
++    QString ir() const { return _ir; }
++
++    QStringList irStates() const { return _irStates; }
++
++    /// Asks the camera's state.
++    Q_INVOKABLE void refresh();
++    Q_INVOKABLE void setDayNight(const QString& mode);
++    Q_INVOKABLE void setIr(const QString& state);
++
++signals:
++    void availableChanged();
++    void stateChanged();
++
++private:
++    /// GET for an empty @p body, POST otherwise.
++    void _send(const QByteArray& body);
++    void _onFinished(QNetworkReply* reply);
++    void _clearState();
++
++    QNetworkAccessManager* _manager = nullptr;
++    QPointer<QNetworkReply> _reply;
++    QString _url;
++    QString _key;
++    QString _error;
++    QString _cameraModel;
++    QString _dayNight;
++    QStringList _dayNightModes;
++    QString _ir;
++    QStringList _irStates;
++};
+diff --git a/src/VideoManager/Cameras/VideoCameraList.cc b/src/VideoManager/Cameras/VideoCameraList.cc
+index fb85e8f..0e9dc44 100644
+--- a/src/VideoManager/Cameras/VideoCameraList.cc
++++ b/src/VideoManager/Cameras/VideoCameraList.cc
+@@ -13,6 +13,7 @@
+ #include <QtCore/QUuid>
+ 
+ #include "AppMessages.h"
++#include "CameraControl.h"
+ #include "AppSettings.h"
+ #include "Fact.h"
+ #include "QGCLoggingCategory.h"
+@@ -24,6 +25,7 @@
+ #include "VideoStreamResolver.h"
+ 
+ #ifdef QGC_GST_STREAMING
++#include "AudioListener.h"
+ #include "AudioTalker.h"
+ #include "RtmpRestreamer.h"
+ #include "StreamTap.h"
+@@ -41,6 +43,8 @@ constexpr const char* kStreamCameraKey = "streamCamera";
+ constexpr const char* kStreamAudioKey = "streamAudio";
+ 
+ constexpr double kMinWindowSize = 0.08;
++/// Where a Pi Bridge's web interface listens unless installed otherwise.
++constexpr int kPiBridgeWebPort = 8090;
+ 
+ }  // namespace
+ 
+@@ -52,6 +56,7 @@ VideoCamera::VideoCamera(const QString& id, VideoSettings* videoSettings, VideoC
+     , _id(id)
+     , _list(list)
+     , _stream(new VideoStreamController(VideoStreamController::Role::Tile, videoSettings, this))
++    , _control(new CameraControl(this))
+     , _recorder(new VideoRecordingService({_stream}, this))
+ {
+ #ifdef QGC_GST_STREAMING
+@@ -208,6 +213,7 @@ void VideoCamera::setAudio(bool audio)
+     if (audio != _audio) {
+         _audio = audio;
+         emit audioChanged();
++        emit hearableChanged();
+         _list->_onCameraEdited(this);
+     }
+ }
+@@ -231,6 +237,48 @@ void VideoCamera::setTalkUrl(const QString& url)
+     }
+ }
+ 
++bool VideoCamera::hearable() const
++{
++#ifdef QGC_GST_STREAMING
++    return _audio || AudioListener::isValidUrl(_soundUrl);
++#else
++    return _audio;
++#endif
++}
++
++void VideoCamera::setSoundUrl(const QString& url)
++{
++    const QString trimmed = url.trimmed();
++    if (trimmed != _soundUrl) {
++        _soundUrl = trimmed;
++        emit soundUrlChanged();
++        emit hearableChanged();
++        _list->_onCameraEdited(this);
++    }
++}
++
++void VideoCamera::setControlUrl(const QString& url)
++{
++    const QString trimmed = url.trimmed();
++    if (trimmed != _controlUrl) {
++        _controlUrl = trimmed;
++        _control->setTarget(_controlUrl, _controlKey);
++        emit controlUrlChanged();
++        _list->_save();
++    }
++}
++
++void VideoCamera::setControlKey(const QString& key)
++{
++    const QString trimmed = key.trimmed();
++    if (trimmed != _controlKey) {
++        _controlKey = trimmed;
++        _control->setTarget(_controlUrl, _controlKey);
++        emit controlKeyChanged();
++        _list->_save();
++    }
++}
++
+ void VideoCamera::setGeometry(const QRectF& geometry)
+ {
+     const double width = std::clamp(geometry.width(), kMinWindowSize, 1.0);
+@@ -257,6 +305,7 @@ VideoCameraList::VideoCameraList(VideoSettings* videoSettings, QObject* parent)
+     _talker = new AudioTalker(this);
+     (void) connect(_talker, &AudioTalker::stateChanged, this, &VideoCameraList::_onTalkerStateChanged);
+     (void) connect(_talker, &AudioTalker::levelChanged, this, &VideoCameraList::talkLevelChanged);
++    _listener = new AudioListener(this);
+ #endif
+     _load();
+     _takeBackVideoSource();
+@@ -369,8 +418,8 @@ void VideoCameraList::_onCameraEdited(VideoCamera* camera)
+     if ((camera == _expandedCamera) && !camera->usable()) {
+         setExpandedCamera(nullptr);
+     }
+-    if (camera->_listening && (!camera->usable() || !camera->audio())) {
+-        _setListening(nullptr);
++    if (camera->_listening) {
++        _setListening((camera->usable() && camera->hearable()) ? camera : nullptr);
+     }
+     if ((camera == _streamCamera) && _streamRequested && !camera->usable()) {
+         stopStream();
+@@ -391,10 +440,18 @@ void VideoCameraList::toggleListening(VideoCamera* camera)
+ 
+ void VideoCameraList::_setListening(VideoCamera* listened)
+ {
++#ifdef QGC_GST_STREAMING
++    // A camera with a sound of its own is heard through it, with its stream muted.
++    if (listened && AudioListener::isValidUrl(listened->soundUrl())) {
++        _listener->start(listened->soundUrl());
++    } else {
++        _listener->stop();
++    }
++#endif
+     for (VideoCamera* const camera : _list()) {
+         const bool listening = (camera == listened);
+ #ifdef QGC_GST_STREAMING
+-        camera->_tap->setMuted(!listening);
++        camera->_tap->setMuted(!listening || AudioListener::isValidUrl(camera->soundUrl()));
+ #endif
+         if (listening != camera->_listening) {
+             camera->_listening = listening;
+@@ -627,6 +684,28 @@ QString VideoCameraList::talkUrlFor(const QString& url)
+     return talk.toString();
+ }
+ 
++QString VideoCameraList::micUrlFor(const QString& url)
++{
++    const QString talk = talkUrlFor(url);
++    return talk.isEmpty() ? QString() : talk.chopped(4) + QStringLiteral("mic");
++}
++
++QString VideoCameraList::controlUrlFor(const QString& url)
++{
++    const QUrl parsed(url.trimmed());
++    const QString name = parsed.path().section(QLatin1Char('/'), 1, 1);
++    if (!parsed.isValid() || !parsed.scheme().startsWith(QLatin1String("rtsp"), Qt::CaseInsensitive) || parsed.host().isEmpty() ||
++        name.isEmpty()) {
++        return {};
++    }
++    QUrl control;
++    control.setScheme(QStringLiteral("http"));
++    control.setHost(parsed.host());
++    control.setPort(kPiBridgeWebPort);
++    control.setPath(QStringLiteral("/api/cameras/%1/control").arg(name));
++    return control.toString();
++}
++
+ QString VideoCameraList::maskedUrl(const QString& url)
+ {
+     const qsizetype authority = url.indexOf(QLatin1String("://"));
+@@ -713,6 +792,7 @@ void VideoCameraList::shutDown()
+ #ifdef QGC_GST_STREAMING
+     _restreamer->shutDown();
+     _talker->shutDown();
++    _listener->shutDown();
+ #endif
+     for (VideoCamera* const camera : _list()) {
+         camera->stream()->shutDown();
+@@ -745,6 +825,9 @@ void VideoCameraList::_load()
+         camera->setTcp(json[QLatin1StringView("tcp")].toBool(true));
+         camera->setAudio(json[QLatin1StringView("audio")].toBool(true));
+         camera->setTalkUrl(json[QLatin1StringView("talkUrl")].toString());
++        camera->setSoundUrl(json[QLatin1StringView("soundUrl")].toString());
++        camera->setControlUrl(json[QLatin1StringView("controlUrl")].toString());
++        camera->setControlKey(json[QLatin1StringView("controlKey")].toString());
+         const QJsonArray geometry = json[QLatin1StringView("geometry")].toArray();
+         if (geometry.size() == 4) {
+             camera->setGeometry(QRectF(geometry[0].toDouble(), geometry[1].toDouble(), geometry[2].toDouble(), geometry[3].toDouble()));
+@@ -777,6 +860,9 @@ void VideoCameraList::_save() const
+             {QStringLiteral("tcp"), camera->tcp()},
+             {QStringLiteral("audio"), camera->audio()},
+             {QStringLiteral("talkUrl"), camera->talkUrl()},
++            {QStringLiteral("soundUrl"), camera->soundUrl()},
++            {QStringLiteral("controlUrl"), camera->controlUrl()},
++            {QStringLiteral("controlKey"), camera->controlKey()},
+             {QStringLiteral("geometry"), QJsonArray{geometry.x(), geometry.y(), geometry.width(), geometry.height()}},
+         });
+     }
+diff --git a/src/VideoManager/Cameras/VideoCameraList.h b/src/VideoManager/Cameras/VideoCameraList.h
+index 6ad1946..a5c6c92 100644
+--- a/src/VideoManager/Cameras/VideoCameraList.h
++++ b/src/VideoManager/Cameras/VideoCameraList.h
+@@ -15,7 +15,9 @@
+ #include "VideoReceiver.h"
+ 
+ class QmlObjectListModel;
++class AudioListener;
+ class AudioTalker;
++class CameraControl;
+ class RtmpRestreamer;
+ class StreamTap;
+ class VideoRecordingService;
+@@ -30,9 +32,12 @@ class VideoCamera : public QObject
+     QML_ELEMENT
+     QML_UNCREATABLE("")
+     Q_MOC_INCLUDE("VideoStreamController.h")
++    Q_MOC_INCLUDE("CameraControl.h")
+ 
+     // clang-format off
+     Q_PROPERTY(VideoStreamController* stream READ stream CONSTANT FINAL)
++    /// Day/night and the infrared light, through the camera's Pi Bridge: see controlUrl.
++    Q_PROPERTY(CameraControl* control READ control CONSTANT FINAL)
+ 
+     Q_PROPERTY(QString name      READ name      WRITE setName      NOTIFY nameChanged      FINAL)
+     Q_PROPERTY(bool    enabled   READ enabled   WRITE setEnabled   NOTIFY enabledChanged   FINAL)
+@@ -45,11 +50,20 @@ class VideoCamera : public QObject
+     /// Where the user's voice goes to be played by the vehicle's speakers: an RTSP path that records, as a Pi Bridge's
+     /// "talk"; empty for none.
+     Q_PROPERTY(QString talkUrl   READ talkUrl   WRITE setTalkUrl   NOTIFY talkUrlChanged   FINAL)
++    /// The sound to hear when the camera is listened to, in place of its stream's: an RTSP stream of sound alone, as a
++    /// Pi Bridge's "mic"; empty for the stream's own.
++    Q_PROPERTY(QString soundUrl  READ soundUrl  WRITE setSoundUrl  NOTIFY soundUrlChanged  FINAL)
++    /// The camera's control in its Pi Bridge's web API, as "http://<pi>:8090/api/cameras/<name>/control"; empty for none.
++    Q_PROPERTY(QString controlUrl READ controlUrl WRITE setControlUrl NOTIFY controlUrlChanged FINAL)
++    /// The control key that the Pi Bridge made for the ground station.
++    Q_PROPERTY(QString controlKey READ controlKey WRITE setControlKey NOTIFY controlKeyChanged FINAL)
+     /// The window's place, in fractions of the view.
+     Q_PROPERTY(QRectF  geometry  READ geometry  WRITE setGeometry  NOTIFY geometryChanged  FINAL)
+     Q_PROPERTY(bool    mainUrlValid READ mainUrlValid              NOTIFY mainUrlChanged   FINAL)
+     Q_PROPERTY(bool    subUrlValid  READ subUrlValid               NOTIFY subUrlChanged    FINAL)
+     Q_PROPERTY(bool    talkUrlValid READ talkUrlValid              NOTIFY talkUrlChanged   FINAL)
++    /// Has sound to hear: its stream's, or soundUrl's.
++    Q_PROPERTY(bool    hearable     READ hearable                  NOTIFY hearableChanged  FINAL)
+     /// Fills the Fly View, in place of its window: see VideoCameraList::expandedCamera.
+     Q_PROPERTY(bool    expanded     READ expanded                  NOTIFY expandedChanged    FINAL)
+     Q_PROPERTY(bool    listening    READ listening                 NOTIFY listeningChanged   FINAL)
+@@ -75,6 +89,8 @@ class VideoCamera : public QObject
+ 
+     VideoStreamController* stream() const { return _stream; }
+ 
++    CameraControl* control() const { return _control; }
++
+     QString name() const { return _name; }
+ 
+     bool enabled() const { return _enabled; }
+@@ -89,6 +105,14 @@ class VideoCamera : public QObject
+ 
+     QString talkUrl() const { return _talkUrl; }
+ 
++    QString soundUrl() const { return _soundUrl; }
++
++    bool hearable() const;
++
++    QString controlUrl() const { return _controlUrl; }
++
++    QString controlKey() const { return _controlKey; }
++
+     QRectF geometry() const { return _geometry; }
+ 
+     bool mainUrlValid() const { return isValidUrl(_mainUrl); }
+@@ -124,6 +148,9 @@ class VideoCamera : public QObject
+     void setTcp(bool tcp);
+     void setAudio(bool audio);
+     void setTalkUrl(const QString& url);
++    void setSoundUrl(const QString& url);
++    void setControlUrl(const QString& url);
++    void setControlKey(const QString& key);
+     void setGeometry(const QRectF& geometry);
+ 
+ signals:
+@@ -134,6 +161,10 @@ class VideoCamera : public QObject
+     void tcpChanged();
+     void audioChanged();
+     void talkUrlChanged();
++    void soundUrlChanged();
++    void hearableChanged();
++    void controlUrlChanged();
++    void controlKeyChanged();
+     void geometryChanged();
+     void expandedChanged();
+     void listeningChanged();
+@@ -158,6 +189,10 @@ class VideoCamera : public QObject
+     bool _tcp = true;
+     bool _audio = true;
+     QString _talkUrl;
++    QString _soundUrl;
++    CameraControl* const _control;
++    QString _controlUrl;
++    QString _controlKey;
+     QRectF _geometry;
+     bool _expanded = false;
+     bool _listening = false;
+@@ -241,6 +276,12 @@ class VideoCameraList : public QObject
+     /// The speakers' address of a Pi Bridge that a camera of @p url plays through: its "talk" path, without the
+     /// password; empty for an address that isn't RTSP.
+     Q_INVOKABLE static QString talkUrlFor(const QString& url);
++    /// The camera control of a Pi Bridge that a camera of @p url plays through, at its web interface's usual port;
++    /// empty for an address that isn't RTSP or names no path.
++    Q_INVOKABLE static QString controlUrlFor(const QString& url);
++    /// The microphone of a Pi Bridge's USB sound card, which a camera of @p url plays through: its "mic" path, without
++    /// the password; empty for an address that isn't RTSP.
++    Q_INVOKABLE static QString micUrlFor(const QString& url);
+ 
+     QmlObjectListModel* cameras() const { return _cameras; }
+ 
+@@ -314,6 +355,7 @@ class VideoCameraList : public QObject
+     QmlObjectListModel* const _cameras;
+     RtmpRestreamer* _restreamer = nullptr;
+     AudioTalker* _talker = nullptr;
++    AudioListener* _listener = nullptr;
+     std::function<VideoReceiver*(QObject*)> _receiverFactory;
+     QPointer<VideoCamera> _expandedCamera;
+     QPointer<VideoCamera> _streamCamera;
+diff --git a/src/VideoManager/GStreamer/CMakeLists.txt b/src/VideoManager/GStreamer/CMakeLists.txt
+index 043d1fe..ab6864d 100644
+--- a/src/VideoManager/GStreamer/CMakeLists.txt
++++ b/src/VideoManager/GStreamer/CMakeLists.txt
+@@ -143,6 +143,8 @@ target_sources(
+         # Pipeline: the receiver, its worker, sessions and branches.
+         Pipeline/AudioBranch.cc
+         Pipeline/AudioBranch.h
++        Pipeline/AudioListener.cc
++        Pipeline/AudioListener.h
+         Pipeline/AudioTalker.cc
+         Pipeline/AudioTalker.h
+         Pipeline/BranchContext.h
+diff --git a/src/VideoManager/GStreamer/Pipeline/AudioListener.cc b/src/VideoManager/GStreamer/Pipeline/AudioListener.cc
+new file mode 100644
+index 0000000..96cc611
+--- /dev/null
++++ b/src/VideoManager/GStreamer/Pipeline/AudioListener.cc
+@@ -0,0 +1,168 @@
++#include "AudioListener.h"
++
++#include <chrono>
++
++#include <QtCore/QThreadPool>
++#include <QtCore/QUrl>
++
++#include "QGCLoggingCategory.h"
++
++QGC_LOGGING_CATEGORY(AudioListenerLog, "Video.AudioListener")
++
++namespace {
++
++using namespace std::chrono_literals;
++
++constexpr std::chrono::milliseconds kListenPollInterval = 100ms;
++constexpr std::chrono::milliseconds kListenRetryInterval = 3s;
++
++}  // namespace
++
++AudioListener::AudioListener(QObject* parent)
++    : QObject(parent)
++{
++    _pollTimer.setInterval(kListenPollInterval);
++    (void) connect(&_pollTimer, &QTimer::timeout, this, &AudioListener::_poll);
++    _retryTimer.setInterval(kListenRetryInterval);
++    _retryTimer.setSingleShot(true);
++    (void) connect(&_retryTimer, &QTimer::timeout, this, &AudioListener::_open);
++}
++
++AudioListener::~AudioListener()
++{
++    shutDown();
++}
++
++bool AudioListener::isValidUrl(const QString& url)
++{
++    const QUrl parsed(url);
++    return parsed.isValid() && (parsed.scheme().compare(QLatin1String("rtsp"), Qt::CaseInsensitive) == 0) && !parsed.host().isEmpty() && (parsed.path().size() > 1);
++}
++
++void AudioListener::start(const QString& url)
++{
++    if ((url == _url) && (_pipeline || _retryTimer.isActive())) {
++        return;
++    }
++    stop();
++    if (!isValidUrl(url)) {
++        return;
++    }
++    _url = url;
++    _open();
++}
++
++void AudioListener::stop()
++{
++    _url.clear();
++    _pollTimer.stop();
++    _retryTimer.stop();
++    _disposePipeline();
++    _setPlaying(false);
++}
++
++void AudioListener::shutDown()
++{
++    _url.clear();
++    _pollTimer.stop();
++    _retryTimer.stop();
++    if (_pipeline) {
++        (void) gst_element_set_state(_pipeline.get(), GST_STATE_NULL);
++        _pipeline.reset();
++    }
++}
++
++void AudioListener::_open()
++{
++    if (_url.isEmpty()) {
++        return;
++    }
++    // clang-format off
++    static constexpr const char kDescription[] =
++        "rtspsrc name=src protocols=tcp latency=150 ! decodebin ! audioconvert ! audioresample ! autoaudiosink sync=false";
++    // clang-format on
++
++    GError* rawError = nullptr;
++    GStreamer::GstElementPtr pipeline = GStreamer::adoptFloating(gst_parse_launch_full(kDescription, nullptr, GST_PARSE_FLAG_FATAL_ERRORS, &rawError));
++    const GStreamer::GErrorPtr parseError = GStreamer::adoptError(rawError);
++    GStreamer::GstElementPtr source;
++    if (pipeline) {
++        source = GStreamer::adoptElement(gst_bin_get_by_name(GST_BIN(pipeline.get()), "src"));
++    }
++    if (!pipeline || parseError || !source) {
++        qCWarning(AudioListenerLog) << "Unable to build the listen pipeline:" << (parseError ? parseError->message : "(none)");
++        _url.clear();
++        return;
++    }
++    g_object_set(source.get(), "location", _url.toUtf8().constData(), nullptr);
++
++    _pipeline = std::move(pipeline);
++    _pollTimer.start();
++    if (gst_element_set_state(_pipeline.get(), GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
++        _retryLater();
++        return;
++    }
++    qCDebug(AudioListenerLog) << "Listening to" << QUrl(_url).toDisplayString(QUrl::RemoveUserInfo);
++}
++
++void AudioListener::_retryLater()
++{
++    _pollTimer.stop();
++    _disposePipeline();
++    _setPlaying(false);
++    if (!_url.isEmpty()) {
++        _retryTimer.start();
++    }
++}
++
++void AudioListener::_poll()
++{
++    if (!_pipeline) {
++        return;
++    }
++    const GStreamer::GstBusPtr bus = GStreamer::adoptBus(gst_element_get_bus(_pipeline.get()));
++    while (const GStreamer::GstMessagePtr message = GStreamer::adoptMessage(gst_bus_pop(bus.get()))) {
++        switch (GST_MESSAGE_TYPE(message.get())) {
++            case GST_MESSAGE_STATE_CHANGED:
++                if (GST_MESSAGE_SRC(message.get()) == GST_OBJECT(_pipeline.get())) {
++                    GstState state = GST_STATE_NULL;
++                    gst_message_parse_state_changed(message.get(), nullptr, &state, nullptr);
++                    _setPlaying(state == GST_STATE_PLAYING);
++                }
++                break;
++            case GST_MESSAGE_LATENCY:
++                (void) gst_bin_recalculate_latency(GST_BIN(_pipeline.get()));
++                break;
++            case GST_MESSAGE_ERROR: {
++                const auto [error, debug] = GStreamer::parseMessageError(message.get());
++                qCDebug(AudioListenerLog) << "Listen error from" << GST_OBJECT_NAME(GST_MESSAGE_SRC(message.get())) << (error ? error->message : "(none)");
++                _retryLater();
++                return;
++            }
++            case GST_MESSAGE_EOS:
++                _retryLater();
++                return;
++            default:
++                break;
++        }
++    }
++}
++
++void AudioListener::_setPlaying(bool playing)
++{
++    if (playing != _playing) {
++        _playing = playing;
++        emit playingChanged();
++    }
++}
++
++void AudioListener::_disposePipeline()
++{
++    if (!_pipeline) {
++        return;
++    }
++    QThreadPool::globalInstance()->start([pipeline = _pipeline.release()]() {
++        (void) gst_element_set_state(pipeline, GST_STATE_NULL);
++        gst_object_unref(pipeline);
++    });
++}
+diff --git a/src/VideoManager/GStreamer/Pipeline/AudioListener.h b/src/VideoManager/GStreamer/Pipeline/AudioListener.h
+new file mode 100644
+index 0000000..a09c3dd
+--- /dev/null
++++ b/src/VideoManager/GStreamer/Pipeline/AudioListener.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <QtCore/QObject>
++#include <QtCore/QString>
++#include <QtCore/QTimer>
++
++#include "GstScoped.h"
++
++/// \brief Plays the sound of an RTSP stream that carries sound alone, as a Pi Bridge's "mic", the microphone of its USB
++/// sound card: what a camera without one of its own is heard by.
++///
++/// Reconnects while it plays, as the stream that starts on demand may be late. Ending a session, which may wait for the
++/// server, happens on the thread pool.
++///
++/// Threading: the GUI thread.
++class AudioListener : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit AudioListener(QObject* parent = nullptr);
++    ~AudioListener() override;
++
++    /// An rtsp:// URL with a host and a path.
++    static bool isValidUrl(const QString& url);
++
++    /// Plays @p url until stop(), replacing what plays.
++    void start(const QString& url);
++    void stop();
++    /// stop() that returns once the session has ended, for when the application goes away.
++    void shutDown();
++
++    QString url() const { return _url; }
++
++    /// Sound arrives.
++    bool playing() const { return _playing; }
++
++signals:
++    void playingChanged();
++
++private:
++    void _open();
++    void _poll();
++    void _retryLater();
++    void _setPlaying(bool playing);
++    void _disposePipeline();
++
++    QString _url;
++    bool _playing = false;
++    GStreamer::GstElementPtr _pipeline;
++    QTimer _pollTimer;
++    QTimer _retryTimer;
++};
+diff --git a/src/VideoManager/Qml/CMakeLists.txt b/src/VideoManager/Qml/CMakeLists.txt
+index 4d284de..a0af4a6 100644
+--- a/src/VideoManager/Qml/CMakeLists.txt
++++ b/src/VideoManager/Qml/CMakeLists.txt
+@@ -13,6 +13,7 @@ qt_add_qml_module(
+     QML_FILES
+         CameraFullView.qml
+         CameraIconButton.qml
++        CameraLightButton.qml
+         CameraListSettings.qml
+         CameraPinchZoom.qml
+         CameraRecordButton.qml
+diff --git a/src/VideoManager/Qml/CameraLightButton.qml b/src/VideoManager/Qml/CameraLightButton.qml
+new file mode 100644
+index 0000000..df3beec
+--- /dev/null
++++ b/src/VideoManager/Qml/CameraLightButton.qml
+@@ -0,0 +1,92 @@
++import QtQuick
++import QtQuick.Controls
++import QtQuick.Layouts
++
++import QGroundControl
++import QGroundControl.Controls
++
++// Day/night and the infrared light of the camera, through its Pi Bridge: a button that opens them below it, with the
++// camera's state asked anew each time.
++CameraIconButton {
++    id: root
++
++    property VideoCamera camera
++
++    readonly property CameraControl _control: root.camera ? root.camera.control : null
++
++    visible:    !!root._control && root._control.available
++    icon:       "qrc:/InstrumentValueIcons/brightness-up.svg"
++    highlight:  panel.opened
++    onClicked: {
++        root._control.refresh()
++        panel.open()
++    }
++
++    Popup {
++        id:             panel
++        y:              root.height
++        padding:        ScreenTools.defaultFontPixelWidth
++        closePolicy:    Popup.CloseOnEscape | Popup.CloseOnPressOutside
++
++        background: Rectangle {
++            color:          qgcPal.window
++            border.color:   qgcPal.borderSubtle
++            radius:         ScreenTools.defaultBorderRadius
++        }
++
++        QGCPalette { id: qgcPal; colorGroupEnabled: true }
++
++        GridLayout {
++            columns:        4
++            columnSpacing:  ScreenTools.defaultFontPixelWidth / 2
++            rowSpacing:     ScreenTools.defaultFontPixelHeight / 3
++
++            QGCLabel {
++                Layout.columnSpan:      4
++                Layout.maximumWidth:    ScreenTools.defaultFontPixelWidth * 40
++                text:                   !root._control ? "" : root._control.busy ? qsTr("Asking the camera…")
++                                                                : root._control.error !== "" ? root._control.error : root._control.cameraModel
++                color:                  root._control && root._control.error !== "" ? qgcPal.colorRed : qgcPal.textPrimary
++                textFormat:             Text.PlainText
++                wrapMode:               Text.WordWrap
++                font.pointSize:         ScreenTools.smallFontPointSize
++            }
++
++            QGCLabel { text: qsTr("Picture") }
++
++            Repeater {
++                model: [
++                    { value: "day",   text: qsTr("Day") },
++                    { value: "night", text: qsTr("Night") },
++                    { value: "auto",  text: qsTr("Auto") }
++                ]
++
++                QGCButton {
++                    small:      true
++                    text:       modelData.text
++                    enabled:    !!root._control && !root._control.busy && root._control.dayNightModes.includes(modelData.value)
++                    primary:    !!root._control && root._control.dayNight === modelData.value
++                    onClicked:  root._control.setDayNight(modelData.value)
++                }
++            }
++
++            QGCLabel { text: qsTr("IR light") }
++
++            Repeater {
++                model: [
++                    { value: "On",   text: qsTr("On") },
++                    { value: "Off",  text: qsTr("Off") },
++                    { value: "Auto", text: qsTr("Auto") }
++                ]
++
++                QGCButton {
++                    small:      true
++                    text:       modelData.text
++                    enabled:    !!root._control && !root._control.busy && root._control.irStates.includes(modelData.value)
++                    primary:    !!root._control && root._control.ir === modelData.value
++                    onClicked:  root._control.setIr(modelData.value)
++                }
++            }
++        }
++    }
++}
+diff --git a/src/VideoManager/Qml/CameraListSettings.qml b/src/VideoManager/Qml/CameraListSettings.qml
+index dcc5ce9..fd5138e 100644
+--- a/src/VideoManager/Qml/CameraListSettings.qml
++++ b/src/VideoManager/Qml/CameraListSettings.qml
+@@ -90,6 +90,29 @@ ColumnLayout {
+                 onClicked:          cameraBox.camera.audio = checked
+             }
+ 
++            LabelledComboBox {
++                Layout.fillWidth:   true
++                label:              qsTr("Sound from")
++                model:              [qsTr("The camera's stream"), qsTr("Pi Bridge USB microphone")]
++                currentIndex:       cameraBox.camera && cameraBox.camera.soundUrl !== "" ? 1 : 0
++                onActivated: (index) => {
++                    cameraBox.camera.soundUrl = (index === 0) ? "" : root.cameraList.micUrlFor(cameraBox.camera.mainUrl)
++                }
++            }
++
++            CameraUrlField {
++                Layout.fillWidth:   true
++                label:              qsTr("Microphone")
++                placeholder:        qsTr("rtsp://pi:8554/mic")
++                visible:            !!cameraBox.camera && cameraBox.camera.soundUrl !== ""
++                url:                cameraBox.camera ? cameraBox.camera.soundUrl : ""
++                onEdited: (url) => {
++                    if (cameraBox.camera) {
++                        cameraBox.camera.soundUrl = url
++                    }
++                }
++            }
++
+             CameraUrlField {
+                 Layout.fillWidth:   true
+                 label:              qsTr("Speakers")
+@@ -103,11 +126,45 @@ ColumnLayout {
+                 }
+             }
+ 
++            CameraUrlField {
++                Layout.fillWidth:   true
++                label:              qsTr("Pi Bridge")
++                placeholder:        qsTr("Optional: http://pi:8090/api/cameras/cam1/control, for day/night and the IR light")
++                url:                cameraBox.camera ? cameraBox.camera.controlUrl : ""
++                valid:              !!cameraBox.camera && (cameraBox.camera.controlUrl === "" || cameraBox.camera.control.available || cameraBox.camera.controlKey === "")
++                onEdited: (url) => {
++                    if (cameraBox.camera) {
++                        cameraBox.camera.controlUrl = url
++                    }
++                }
++            }
++
++            CameraUrlField {
++                Layout.fillWidth:   true
++                label:              qsTr("Pi Bridge key")
++                placeholder:        qsTr("The control key from the Cameras tab of Pi Bridge")
++                secret:             true
++                url:                cameraBox.camera ? cameraBox.camera.controlKey : ""
++                onEdited: (url) => {
++                    if (cameraBox.camera) {
++                        cameraBox.camera.controlKey = url
++                    }
++                }
++            }
++
+             QGCButton {
+                 Layout.alignment:   Qt.AlignRight
+                 text:               qsTr("Fill in from the camera's Pi Bridge")
+-                visible:            !!cameraBox.camera && cameraBox.camera.talkUrl === "" && root.cameraList.talkUrlFor(cameraBox.camera.mainUrl) !== ""
+-                onClicked:          cameraBox.camera.talkUrl = root.cameraList.talkUrlFor(cameraBox.camera.mainUrl)
++                visible:            !!cameraBox.camera && ((cameraBox.camera.talkUrl === "" && root.cameraList.talkUrlFor(cameraBox.camera.mainUrl) !== "") ||
++                                                           (cameraBox.camera.controlUrl === "" && root.cameraList.controlUrlFor(cameraBox.camera.mainUrl) !== ""))
++                onClicked: {
++                    if (cameraBox.camera.talkUrl === "") {
++                        cameraBox.camera.talkUrl = root.cameraList.talkUrlFor(cameraBox.camera.mainUrl)
++                    }
++                    if (cameraBox.camera.controlUrl === "") {
++                        cameraBox.camera.controlUrl = root.cameraList.controlUrlFor(cameraBox.camera.mainUrl)
++                    }
++                }
+             }
+ 
+             RowLayout {
+diff --git a/src/VideoManager/Qml/CameraToolBarControls.qml b/src/VideoManager/Qml/CameraToolBarControls.qml
+index b6923cf..485a8c8 100644
+--- a/src/VideoManager/Qml/CameraToolBarControls.qml
++++ b/src/VideoManager/Qml/CameraToolBarControls.qml
+@@ -5,7 +5,7 @@ import QGroundControl
+ import QGroundControl.Controls
+ 
+ // The controls of the camera that fills the Fly View, in the toolbar: its name, recording, talking to its speakers,
+-// listening to it and shrinking it back to its window. Hidden while no camera fills the view.
++// listening to it, its day/night and light, and shrinking it back to its window. Hidden while no camera fills the view.
+ RowLayout {
+     id: root
+ 
+@@ -17,7 +17,7 @@ RowLayout {
+     spacing: ScreenTools.defaultFontPixelWidth / 2
+     visible: !!root._camera
+ 
+-    QGCPalette { id: qgcPal }
++    QGCPalette { id: qgcPal; colorGroupEnabled: true }
+ 
+     QGCLabel {
+         Layout.maximumWidth:    ScreenTools.defaultFontPixelWidth * 16
+@@ -29,29 +29,35 @@ RowLayout {
+     CameraRecordButton {
+         size:       root.buttonSize
+         camera:     root._camera
+-        iconColor:  qgcPal.text
++        iconColor:  qgcPal.textPrimary
+     }
+ 
+     CameraTalkButton {
+         size:       root.buttonSize
+         camera:     root._camera
+         cameraList: root.cameraList
+-        iconColor:  qgcPal.text
++        iconColor:  qgcPal.textPrimary
+         visible:    !!root._camera && root._camera.talkUrlValid
+     }
+ 
+     CameraIconButton {
+         size:       root.buttonSize
+-        iconColor:  qgcPal.text
+-        visible:    !!root._camera && root._camera.audio
++        iconColor:  qgcPal.textPrimary
++        visible:    !!root._camera && root._camera.hearable
+         highlight:  !!root._camera && root._camera.listening
+         icon:       highlight ? "qrc:/InstrumentValueIcons/volume-up.svg" : "qrc:/InstrumentValueIcons/volume-off.svg"
+         onClicked:  root.cameraList.toggleListening(root._camera)
+     }
+ 
++    CameraLightButton {
++        size:       root.buttonSize
++        camera:     root._camera
++        iconColor:  qgcPal.textPrimary
++    }
++
+     CameraIconButton {
+         size:       root.buttonSize
+-        iconColor:  qgcPal.text
++        iconColor:  qgcPal.textPrimary
+         icon:       "qrc:/InstrumentValueIcons/close.svg"
+         onClicked:  root.cameraList.expandedCamera = null
+     }
+diff --git a/src/VideoManager/Qml/CameraWindow.qml b/src/VideoManager/Qml/CameraWindow.qml
+index 263e59f..1d36838 100644
+--- a/src/VideoManager/Qml/CameraWindow.qml
++++ b/src/VideoManager/Qml/CameraWindow.qml
+@@ -134,7 +134,7 @@ Rectangle {
+ 
+             CameraIconButton {
+                 size:       root._buttonSize
+-                visible:    root.camera.audio
++                visible:    root.camera.hearable
+                 highlight:  root.camera.listening
+                 icon:       root.camera.listening ? "qrc:/InstrumentValueIcons/volume-up.svg" : "qrc:/InstrumentValueIcons/volume-off.svg"
+                 onClicked:  root.cameraList.toggleListening(root.camera)
